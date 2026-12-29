@@ -9,7 +9,7 @@ use Paymos\Plugin\CredentialSet;
 
 final class Config
 {
-    public const PLUGIN_VERSION = '1.1.0';
+    public const PLUGIN_VERSION = '1.1.1';
     public const DEFAULT_BASE_URL = CredentialSet::DEFAULT_BASE_URL;
     public const ENV_LIVE = 'live';
     public const ENV_SANDBOX = 'sandbox';

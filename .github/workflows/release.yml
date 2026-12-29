@@ -92,7 +92,7 @@ jobs:
               $zip->addFromString($rel, $contents);
               $zip->setCompressionName($rel, ZipArchive::CM_DEFLATE);
               $zip->setMtimeName($rel, $fixedMtime);
-              $zip->setExternalAttributesName($rel, ZipArchive::OPS_UNIX, 0100644 << 16);
+              $zip->setExternalAttributesName($rel, ZipArchive::OPSYS_UNIX, 0100644 << 16);
           }
 
           if (!$zip->close()) {

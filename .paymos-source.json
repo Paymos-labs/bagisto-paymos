@@ -1,6 +1,6 @@
 {
   "source_repository": "Paymos-labs/paymos",
   "source_path": "plugins/bagisto-paymos",
-  "source_commit": "03fc1009d0140afbcd54e02a626ee92537c05508",
-  "version": "1.1.0"
+  "source_commit": "82fe28eac816f690231a4afac6a9942d17bcd264",
+  "version": "1.1.1"
 }
