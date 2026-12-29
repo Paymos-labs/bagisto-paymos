@@ -4,10 +4,18 @@ declare(strict_types=1);
 
 namespace Paymos\Bagisto\Payment;
 
-use InvalidArgumentException;
-use Paymos\Bagisto\Client\Constants;
-use Paymos\Bagisto\Client\PaymosClient;
-use Paymos\Bagisto\Client\Redactor;
+require_once dirname(__DIR__) . '/Internal/Autoloader.php';
+
+use Paymos\Bagisto\Internal\Autoloader;
+use Paymos\Bagisto\Internal\CheckoutService;
+use Paymos\Bagisto\Internal\Config;
+use Paymos\Bagisto\Internal\CredentialStore;
+use Paymos\Bagisto\Internal\DbDriverInterface;
+use Paymos\Bagisto\Internal\PdoDbDriver;
+use Paymos\Bagisto\Internal\SnapshotStore;
+use Paymos\Client;
+use Paymos\Http\TransportInterface;
+use Paymos\Plugin\AmountGuard;
 use Webkul\Payment\Payment\Payment;
 
 /**
@@ -21,10 +29,42 @@ class Paymos extends Payment
     /** @var string */
     protected $code = 'paymos';
 
+    private ?DbDriverInterface $dbDriver = null;
+    private ?TransportInterface $transport = null;
+
+    /** @var callable|null */
+    private $keyProvider = null;
+
+    /** @var callable|null */
+    private $previousKeysProvider = null;
+
+    /** @var callable|null */
+    private $clock = null;
+
+    /** @var callable|null */
+    private $logger = null;
+
+    public function __construct(
+        ?DbDriverInterface $dbDriver = null,
+        ?TransportInterface $transport = null,
+        ?callable $keyProvider = null,
+        ?callable $previousKeysProvider = null,
+        ?callable $clock = null,
+        ?callable $logger = null
+    ) {
+        Autoloader::register();
+        $this->dbDriver = $dbDriver;
+        $this->transport = $transport;
+        $this->keyProvider = $keyProvider;
+        $this->previousKeysProvider = $previousKeysProvider;
+        $this->clock = $clock;
+        $this->logger = $logger;
+    }
+
     public function getRedirectUrl(): string
     {
         if (function_exists('route')) {
-            return (string) route('paymos.redirect');
+            return (string) \route('paymos.redirect');
         }
 
         return '/paymos/redirect';
@@ -33,9 +73,8 @@ class Paymos extends Payment
     /**
      * Fail-closed availability check:
      * - Method must be active in Bagisto admin config
-     * - Valid prj_* project_id and matching Payment key pair (pk_* + sk_*) required
-     * - Key environment must match configured environment (sandbox vs live)
-     * - Active cart currency (when present) must be in Paymos's 50-currency allowlist with amount > 0
+     * - Paymos credentials for the selected mode (sandbox|live) must be connected in CredentialStore
+     * - Active cart (when present) must have a currency and positive decimal total
      */
     public function isAvailable(): bool
     {
@@ -43,42 +82,54 @@ class Paymos extends Payment
             return false;
         }
 
-        $projectId = trim((string) ($this->getConfigData('project_id') ?? ''));
-        $apiKey = trim((string) ($this->getConfigData('api_key') ?? ''));
-        $apiSecret = trim((string) ($this->getConfigData('api_secret') ?? ''));
-        $configuredEnv = strtolower(trim((string) ($this->getConfigData('environment') ?? '')));
-
-        if ($projectId === '' || $apiKey === '' || $apiSecret === '') {
-            return false;
-        }
-
         try {
-            PaymosClient::validateProjectId($projectId);
-            $meta = Redactor::validateCredentialPair($apiKey, $apiSecret);
-        } catch (InvalidArgumentException) {
-            return false;
-        }
-
-        if ($meta['role'] !== 'payment') {
-            return false;
-        }
-        if ($configuredEnv !== '' && $configuredEnv !== $meta['environment']) {
+            $this->loadActiveConfig();
+        } catch (\Throwable $e) {
             return false;
         }
 
         $cart = $this->getCart();
         if (is_object($cart)) {
             $currency = strtoupper(trim((string) ($cart->cart_currency_code ?? ($cart->base_currency_code ?? ''))));
-            if ($currency === '' || !Constants::isSupportedCurrency($currency)) {
+            if ($currency === '') {
                 return false;
             }
             $grandTotal = $cart->grand_total ?? ($cart->base_grand_total ?? 0);
-            if (!is_numeric($grandTotal) || (float) $grandTotal <= 0.0) {
+            $normalized = AmountGuard::normalizeDecimal(is_float($grandTotal) ? number_format($grandTotal, 2, '.', '') : $grandTotal);
+            if ($normalized === null || $normalized === '0' || $normalized[0] === '-') {
                 return false;
             }
         }
 
         return true;
+    }
+
+    /**
+     * Create or safely reuse/replace a Paymos hosted invoice for a Bagisto order via CheckoutService.
+     *
+     * @param array<string, mixed> $context
+     * @return array{invoice_id: string, payment_url: string, external_order_id: string, reused: bool}
+     */
+    public function createCheckout(array $context): array
+    {
+        $config = $this->loadActiveConfig();
+        $db = $this->resolveDbDriver();
+        $transport = $this->resolveTransport();
+        $clock = $this->clock ?: static fn (): int => time();
+
+        $clientFactory = static function (string $env, Config $cfg) use ($transport, $clock): Client {
+            return new Client($cfg->clientConfig($env), $transport, $clock);
+        };
+
+        $checkout = new CheckoutService(
+            $config,
+            new SnapshotStore($db, $clock),
+            $clientFactory,
+            $clock,
+            $this->logger
+        );
+
+        return $checkout->createCheckout($context);
     }
 
     public function getImage(): string
@@ -105,7 +156,7 @@ class Paymos extends Payment
     /**
      * Return safe non-secret display metadata for Bagisto checkout.
      *
-     * @return array{title:string, value:string}
+     * @return array{title: string, value: string}
      */
     public function getAdditionalDetails(): array
     {
@@ -113,6 +164,77 @@ class Paymos extends Payment
             'title' => $this->getTitle(),
             'value' => $this->getDescription(),
         ];
+    }
+
+    public function getMode(): string
+    {
+        $raw = $this->getConfigData('mode');
+        if (!is_scalar($raw) || trim((string) $raw) === '') {
+            return Config::ENV_SANDBOX;
+        }
+
+        return strtolower(trim((string) $raw));
+    }
+
+    private function loadActiveConfig(): Config
+    {
+        $store = new CredentialStore(
+            $this->resolveDbDriver(),
+            $this->keyProvider,
+            $this->clock,
+            $this->previousKeysProvider
+        );
+
+        return Config::fromSettings(
+            ['mode' => $this->getMode()],
+            $store->loadCredentials()
+        );
+    }
+
+    private function resolveDbDriver(): DbDriverInterface
+    {
+        if ($this->dbDriver !== null) {
+            return $this->dbDriver;
+        }
+
+        if (function_exists('app')) {
+            try {
+                $app = \app();
+                if (is_object($app) && method_exists($app, 'bound') && $app->bound(DbDriverInterface::class) && method_exists($app, 'make')) {
+                    $resolved = $app->make(DbDriverInterface::class);
+                    if ($resolved instanceof DbDriverInterface) {
+                        return $resolved;
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Fall through to PdoDbDriver::fromLaravel().
+            }
+        }
+
+        return PdoDbDriver::fromLaravel();
+    }
+
+    private function resolveTransport(): ?TransportInterface
+    {
+        if ($this->transport !== null) {
+            return $this->transport;
+        }
+
+        if (function_exists('app')) {
+            try {
+                $app = \app();
+                if (is_object($app) && method_exists($app, 'bound') && $app->bound(TransportInterface::class) && method_exists($app, 'make')) {
+                    $resolved = $app->make(TransportInterface::class);
+                    if ($resolved instanceof TransportInterface) {
+                        return $resolved;
+                    }
+                }
+            } catch (\Throwable $e) {
+                // Fall back to default SDK transport.
+            }
+        }
+
+        return null;
     }
 
     private function isConfigTruthy(mixed $value): bool

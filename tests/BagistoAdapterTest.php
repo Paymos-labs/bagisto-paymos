@@ -6,647 +6,899 @@ namespace Paymos\Bagisto\Tests;
 
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
-use Paymos\Bagisto\Client\Constants;
-use Paymos\Bagisto\Client\PaymosClient;
 use Paymos\Bagisto\Http\Controllers\PaymosController;
+use Paymos\Bagisto\Internal\CheckoutService;
+use Paymos\Bagisto\Internal\Config;
+use Paymos\Bagisto\Internal\ConnectHandler;
+use Paymos\Bagisto\Internal\CredentialStore;
+use Paymos\Bagisto\Internal\InMemoryDbDriver;
+use Paymos\Bagisto\Internal\RefundAdapter;
+use Paymos\Bagisto\Internal\RefundIntentStore;
+use Paymos\Bagisto\Internal\SnapshotStore;
+use Paymos\Bagisto\Internal\Translation;
 use Paymos\Bagisto\Payment\Paymos;
 use Paymos\Bagisto\Providers\PaymosServiceProvider;
 use Paymos\Bagisto\Tests\Stubs\BagistoTestRegistry;
-use Paymos\Bagisto\Webhook\FileStateStore;
-use Paymos\Bagisto\Webhook\WebhookVerifier;
+use Paymos\Client;
+use Paymos\Http\CurlTransport;
+use Paymos\Http\HttpResponse;
+use Paymos\Http\MockTransport;
+use Paymos\Http\TransportInterface;
+use Paymos\Plugin\InvoiceReplacementBlockedException;
+use Paymos\Plugin\RefundStates;
 use PHPUnit\Framework\TestCase;
 use Webkul\Sales\Repositories\InvoiceRepository;
 use Webkul\Sales\Repositories\OrderRepository;
 
-/**
- * End-to-end Bagisto 2.x adapter, configuration, provider, migration,
- * checkout redirect, reverse-verified webhook, paid_late, and refund tests.
- */
 final class BagistoAdapterTest extends TestCase
 {
-    private const NOW = 1700000000;
-    private const WEBHOOK_SECRET = 'whsec_bagisto_adapter_test_secret';
+    private const SANDBOX_API_KEY = 'pk_test_bagisto_adapter_01';
+    private const SANDBOX_API_SECRET = 'sk_test_bagisto_adapter_sec_01';
+    private const SANDBOX_PROJECT_ID = 'prj_sandbox_bagisto_adapter';
+    private const SANDBOX_WEBHOOK_SECRET = 'whsec_sandbox_bagisto_adapter';
 
-    private string $tempDir = '';
+    private const LIVE_API_KEY = 'pk_live_bagisto_adapter_01';
+    private const LIVE_API_SECRET = 'sk_live_bagisto_adapter_sec_01';
+    private const LIVE_PROJECT_ID = 'prj_live_bagisto_adapter';
+    private const LIVE_WEBHOOK_SECRET = 'whsec_live_bagisto_adapter';
+
+    private const NOW = 1767000000;
 
     protected function setUp(): void
     {
         BagistoTestRegistry::reset();
-        $this->tempDir = rtrim(sys_get_temp_dir(), '/\\') . '/paymos-bagisto-adapter-' . bin2hex(random_bytes(6));
-        mkdir($this->tempDir, 0700, true);
-        BagistoTestRegistry::$storagePath = $this->tempDir;
     }
 
-    protected function tearDown(): void
+    public function testSystemConfigHasZeroManualSecretFields(): void
     {
-        BagistoTestRegistry::reset();
-        $this->removeDir($this->tempDir);
+        $system = require dirname(__DIR__) . '/src/Config/system.php';
+        self::assertTrue(is_array($system));
+        self::assertSame('sales.payment_methods.paymos', $system[0]['key'] ?? null);
+
+        $fields = $system[0]['fields'] ?? [];
+        $names = array_column($fields, 'name');
+        self::assertSame(['title', 'description', 'active', 'mode', 'sort'], $names);
+
+        $forbidden = ['api_key', 'api_secret', 'project_id', 'webhook_secret', 'previous_webhook_secret', 'secret', 'token'];
+        foreach ($fields as $field) {
+            self::assertNotContains($field['name'], $forbidden);
+            self::assertNotSame('password', $field['type']);
+        }
+
+        $modeField = null;
+        foreach ($fields as $field) {
+            if ($field['name'] === 'mode') {
+                $modeField = $field;
+            }
+        }
+        self::assertNotNull($modeField);
+        $modeValues = array_column($modeField['options'], 'value');
+        self::assertSame(['sandbox', 'live'], $modeValues);
     }
 
-    public function testConfigFilesServiceProviderRoutesAndMigration(): void
+    public function testServiceProviderRegistersConfigsRoutesMigrationsScheduleAndDiSeams(): void
     {
-        $root = dirname(__DIR__);
-
-        // 1. paymentmethods.php
-        $paymentMethods = require $root . '/src/Config/paymentmethods.php';
-        self::assertArrayHasKey('paymos', $paymentMethods);
-        self::assertSame('paymos', $paymentMethods['paymos']['code']);
-        self::assertSame(Paymos::class, $paymentMethods['paymos']['class']);
-        self::assertFalse($paymentMethods['paymos']['active']);
-
-        // 2. system.php write-only secrets schema
-        $system = require $root . '/src/Config/system.php';
-        self::assertSame('sales.payment_methods.paymos', $system[0]['key']);
-        $fieldsByName = [];
-        foreach ($system[0]['fields'] as $field) {
-            $fieldsByName[$field['name']] = $field;
-        }
-        foreach (['api_secret', 'webhook_secret', 'previous_webhook_secret'] as $secretField) {
-            self::assertArrayHasKey($secretField, $fieldsByName);
-            self::assertSame('password', $fieldsByName[$secretField]['type']);
-            self::assertTrue($fieldsByName[$secretField]['write_only']);
-        }
-
-        // 3. PaymosServiceProvider registers configs, routes, and migrations
-        $provider = new PaymosServiceProvider();
+        $app = BagistoTestRegistry::$app;
+        $provider = new PaymosServiceProvider($app);
         $provider->register();
         $provider->boot();
 
         self::assertArrayHasKey('payment_methods', BagistoTestRegistry::$mergedConfigs);
         self::assertArrayHasKey('core', BagistoTestRegistry::$mergedConfigs);
-        self::assertCount(1, BagistoTestRegistry::$loadedRouteFiles);
+        self::assertCount(2, BagistoTestRegistry::$loadedRouteFiles);
         self::assertCount(1, BagistoTestRegistry::$loadedMigrationPaths);
 
-        $routeNames = [];
-        $webhookRoute = null;
+        // Contract 2b DI seam: default TransportInterface resolves to CurlTransport
+        self::assertTrue($app->bound(TransportInterface::class));
+        self::assertInstanceOf(CurlTransport::class, $app->make(TransportInterface::class));
+
+        // Contract 2b DI seam: pre-bound custom TransportInterface is NOT overwritten by bindIf()
+        $customTransport = new MockTransport([]);
+        $app2 = new \Paymos\Bagisto\Tests\Stubs\FakeLaravelApp();
+        $app2->bind(TransportInterface::class, static fn (): TransportInterface => $customTransport);
+        $provider2 = new PaymosServiceProvider($app2);
+        $provider2->register();
+        self::assertSame($customTransport, $app2->make(TransportInterface::class));
+
+        // Contract 2b DI seam: connect_base_url config override
+        self::assertSame(ConnectHandler::CONNECT_BASE_URL, PaymosServiceProvider::resolveConnectBaseUrl());
+        BagistoTestRegistry::$laravelConfig['paymos.connect_base_url'] = 'https://dev-local.paymos.io/';
+        self::assertSame('https://dev-local.paymos.io', PaymosServiceProvider::resolveConnectBaseUrl());
+
+        // Scheduled 10-minute reconciliation registered
+        self::assertCount(1, BagistoTestRegistry::$scheduledJobs);
+        self::assertSame('everyTenMinutes', BagistoTestRegistry::$scheduledJobs[0]['frequency']);
+        self::assertSame('paymos-bagisto-reconcile', BagistoTestRegistry::$scheduledJobs[0]['name']);
+        self::assertTrue(BagistoTestRegistry::$scheduledJobs[0]['without_overlapping']);
+
+        // Routes registered with exact paths & middleware
+        $routesByName = [];
         foreach (BagistoTestRegistry::$routes as $r) {
-            if ($r['name'] !== null) {
-                $routeNames[] = $r['name'];
-            }
-            if ($r['name'] === 'paymos.webhook') {
-                $webhookRoute = $r;
+            if (is_string($r['name'])) {
+                $routesByName[$r['name']] = $r;
             }
         }
-        self::assertContains('paymos.redirect', $routeNames);
-        self::assertContains('paymos.cancel', $routeNames);
-        self::assertContains('paymos.return', $routeNames);
-        self::assertContains('paymos.webhook', $routeNames);
-        self::assertContains('paymos.admin.refund', $routeNames);
-        self::assertNotNull($webhookRoute);
-        self::assertContains('App\\Http\\Middleware\\VerifyCsrfToken', $webhookRoute['without_middleware']);
-        self::assertContains('Illuminate\\Foundation\\Http\\Middleware\\VerifyCsrfToken', $webhookRoute['without_middleware']);
-        self::assertContains('Illuminate\\Foundation\\Http\\Middleware\\ValidateCsrfToken', $webhookRoute['without_middleware']);
+        self::assertSame('/paymos/redirect', $routesByName['paymos.redirect']['uri'] ?? null);
+        self::assertSame('/paymos/success', $routesByName['paymos.success']['uri'] ?? null);
+        self::assertSame('/paymos/cancel', $routesByName['paymos.cancel']['uri'] ?? null);
+        self::assertSame('/paymos/webhook', $routesByName['paymos.webhook']['uri'] ?? null);
+        self::assertSame(['POST'], $routesByName['paymos.webhook']['methods'] ?? null);
+        self::assertNotEmpty($routesByName['paymos.webhook']['without_middleware'] ?? []);
 
-        // 4. Migration creates paymos_bagisto_invoices and paymos_bagisto_webhook_events
-        $migration = require $root . '/src/Database/Migrations/2026_12_29_000001_create_paymos_tables.php';
+        foreach (['paymos.admin.connect.start', 'paymos.admin.connect.poll', 'paymos.admin.connect.disconnect', 'paymos.admin.refunds.panel', 'paymos.admin.refunds.submit', 'paymos.admin.refunds.check'] as $adminRoute) {
+            self::assertArrayHasKey($adminRoute, $routesByName);
+            self::assertContains('admin', $routesByName[$adminRoute]['middleware']);
+            self::assertContains('web', $routesByName[$adminRoute]['middleware']);
+        }
+    }
+
+    public function testMigrationCreatesAndDropsAllFivePaymosBagistoTables(): void
+    {
+        $migration = require dirname(__DIR__) . '/src/Database/Migrations/2026_12_29_000001_create_paymos_tables.php';
         $migration->up();
-        self::assertArrayHasKey('paymos_bagisto_invoices', BagistoTestRegistry::$tables);
-        self::assertArrayHasKey('paymos_bagisto_webhook_events', BagistoTestRegistry::$tables);
-        self::assertTrue(BagistoTestRegistry::$tables['paymos_bagisto_invoices']['external_order_id']['unique']);
-        self::assertTrue(BagistoTestRegistry::$tables['paymos_bagisto_invoices']['invoice_id']['unique']);
-        self::assertTrue(BagistoTestRegistry::$tables['paymos_bagisto_webhook_events']['event_id']['unique']);
+
+        $expectedTables = [
+            'paymos_bagisto_settings',
+            'paymos_bagisto_webhook_events',
+            'paymos_bagisto_invoice_snapshots',
+            'paymos_bagisto_refund_intents',
+            'paymos_bagisto_refund_observations',
+        ];
+        foreach ($expectedTables as $table) {
+            self::assertArrayHasKey($table, BagistoTestRegistry::$tables, 'Missing table from migration: ' . $table);
+        }
+
+        // Key columns check
+        self::assertArrayHasKey('setting_key', BagistoTestRegistry::$tables['paymos_bagisto_settings']);
+        self::assertArrayHasKey('owner_token', BagistoTestRegistry::$tables['paymos_bagisto_webhook_events']);
+        self::assertArrayHasKey('paid_late_noted', BagistoTestRegistry::$tables['paymos_bagisto_invoice_snapshots']);
+        self::assertArrayHasKey('version', BagistoTestRegistry::$tables['paymos_bagisto_refund_intents']);
+        self::assertArrayHasKey('withdrawal_id', BagistoTestRegistry::$tables['paymos_bagisto_refund_observations']);
+
+        // Idempotent second up() does not error
+        $migration->up();
+        self::assertCount(5, BagistoTestRegistry::$tables);
 
         $migration->down();
-        self::assertContains('paymos_bagisto_webhook_events', BagistoTestRegistry::$droppedTables);
-        self::assertContains('paymos_bagisto_invoices', BagistoTestRegistry::$droppedTables);
+        self::assertCount(0, BagistoTestRegistry::$tables);
+        self::assertCount(5, BagistoTestRegistry::$droppedTables);
     }
 
-    public function testPaymentMethodAvailabilityRedirectUrlAndImage(): void
+    public function testPaymentAdapterAvailabilityChecksConnectionAndCart(): void
     {
-        $method = new Paymos();
-        self::assertSame('https://store.example/paymos/redirect', $method->getRedirectUrl());
-        self::assertStringContainsString('data:image/svg+xml;base64,', $method->getImage());
-        self::assertFalse($method->isAvailable());
+        $db = new InMemoryDbDriver();
+        $gateway = new Paymos($db);
 
-        BagistoTestRegistry::$config = [
-            'sales.payment_methods.paymos.active'      => true,
-            'sales.payment_methods.paymos.environment' => 'sandbox',
-            'sales.payment_methods.paymos.project_id'  => 'prj_shop_1',
-            'sales.payment_methods.paymos.api_key'     => 'pk_test_shop_1',
-            'sales.payment_methods.paymos.api_secret'  => 'sk_test_shop_1',
-        ];
+        // Inactive -> false
+        self::assertFalse($gateway->isAvailable());
+
+        // Active but disconnected -> false
+        BagistoTestRegistry::$config['sales.payment_methods.paymos.active'] = true;
+        BagistoTestRegistry::$config['sales.payment_methods.paymos.mode'] = 'sandbox';
+        self::assertFalse($gateway->isAvailable());
+
+        // Connected + valid cart -> true
+        (new CredentialStore($db, null, static fn (): int => self::NOW))->saveCredentials($this->sampleCredentials());
         BagistoTestRegistry::$cart = (object) [
-            'id'                 => 42,
+            'id' => 77,
             'cart_currency_code' => 'USD',
-            'grand_total'        => 99.50,
+            'grand_total' => 49.50,
         ];
-        self::assertTrue($method->isAvailable());
+        self::assertTrue($gateway->isAvailable());
+        self::assertSame('https://store.example/paymos/redirect', $gateway->getRedirectUrl());
 
-        // Unsupported currency disables Paymos fail-closed
-        BagistoTestRegistry::$cart->cart_currency_code = 'XYZ';
-        self::assertFalse($method->isAvailable());
-
-        // Environment mismatch (live config with test key) disables Paymos fail-closed
-        BagistoTestRegistry::$cart->cart_currency_code = 'USD';
-        BagistoTestRegistry::$config['sales.payment_methods.paymos.environment'] = 'live';
-        self::assertFalse($method->isAvailable());
-    }
-
-    public function testEndToEndCheckoutReverseVerifiedWebhookPaidLateAndRefunds(): void
-    {
-        $orderRepo = new OrderRepository();
-        $invoiceRepo = new InvoiceRepository($orderRepo);
-        $store = new FileStateStore($this->tempDir . '/bagisto-state.json');
-
-        $apiCalls = [];
-        $client = new PaymosClient(
-            'pk_test_bagisto_1',
-            'sk_test_bagisto_1',
-            'prj_bagisto_1',
-            Constants::API_BASE_URL,
-            15,
-            static function (string $method, string $url, array $headers, string $body) use (&$apiCalls): array {
-                $apiCalls[] = ['method' => $method, 'url' => $url, 'headers' => $headers, 'body' => $body];
-
-                if ($method === 'POST' && str_ends_with($url, '/v1/invoices')) {
-                    $decoded = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
-
-                    return [
-                        'status' => 201,
-                        'body'   => json_encode([
-                            'invoice_id'  => 'inv_bagisto_1001',
-                            'project_id'  => 'prj_bagisto_1',
-                            'status'      => 'awaiting_client',
-                            'is_test'     => true,
-                            'payment_url' => 'https://checkout.paymos.io/invoice/inv_bagisto_1001?returnUrl=https%3A%2F%2Fstore.example%2Fpaymos%2Freturn',
-                            'order'       => [
-                                'external_id' => $decoded['external_order_id'],
-                                'amount'      => $decoded['amount'],
-                                'currency'    => $decoded['currency'],
-                            ],
-                        ], JSON_THROW_ON_ERROR),
-                    ];
-                }
-
-                if ($method === 'GET' && str_ends_with($url, '/v1/invoices/inv_bagisto_1001')) {
-                    return [
-                        'status' => 200,
-                        'body'   => json_encode([
-                            'invoice_id' => 'inv_bagisto_1001',
-                            'project_id' => 'prj_bagisto_1',
-                            'status'     => 'paid',
-                            'is_test'    => true,
-                            'order'      => [
-                                'external_id' => 'BAG-1001',
-                                'amount'      => '49.00',
-                                'currency'    => 'USD',
-                            ],
-                        ], JSON_THROW_ON_ERROR),
-                    ];
-                }
-
-                if ($method === 'POST' && str_ends_with($url, '/v1/refunds')) {
-                    $decoded = json_decode($body, true, 32, JSON_THROW_ON_ERROR);
-
-                    return [
-                        'status' => 201,
-                        'body'   => json_encode([
-                            'withdrawal_id'     => 'wdr_ref_' . $decoded['mode'],
-                            'invoice_id'        => $decoded['invoice_id'],
-                            'mode'              => $decoded['mode'],
-                            'external_order_id' => $decoded['external_order_id'],
-                            'status'            => 'created',
-                            'type'              => 'refund',
-                        ], JSON_THROW_ON_ERROR),
-                    ];
-                }
-
-                return ['status' => 404, 'body' => '{"detail":"not found"}'];
-            },
-            static fn(): int => self::NOW
-        );
-
+        // Zero cart -> false
         BagistoTestRegistry::$cart = (object) [
-            'id'                 => 77,
+            'id' => 78,
             'cart_currency_code' => 'USD',
-            'grand_total'        => 49.00,
-            'items'              => [
-                (object) ['id' => 1, 'name' => 'Bagisto Pro License', 'sku' => 'BAG-PRO', 'quantity' => 2, 'price' => 24.50],
-            ],
+            'grand_total' => 0,
         ];
-
-        $controller = new PaymosController(
-            $orderRepo,
-            $invoiceRepo,
-            $store,
-            $client,
-            [
-                'environment'               => 'sandbox',
-                'project_id'                => 'prj_bagisto_1',
-                'api_key'                   => 'pk_test_bagisto_1',
-                'api_secret'                => 'sk_test_bagisto_1',
-                'webhook_secret'            => self::WEBHOOK_SECRET,
-                'webhook_tolerance_seconds' => 300,
-            ],
-            static fn(): int => self::NOW
-        );
-
-        // 1. Checkout redirect creates signed POST /v1/invoices, persists cancel_token,
-        // and returns 302 to validated payment_url containing ?returnUrl=... and &cancelUrl=...cancel_token=...
-        $redirectResp = $controller->redirect(new Request('GET'));
-        self::assertInstanceOf(RedirectResponse::class, $redirectResp);
-        self::assertSame(302, $redirectResp->getStatusCode());
-        $savedAttempt = $store->findOrderAttempt('BAG-1001');
-        self::assertNotNull($savedAttempt);
-        self::assertTrue(is_string($savedAttempt['cancel_token'] ?? null));
-        self::assertMatchesRegularExpression('/\A[0-9a-f]{64}\z/', $savedAttempt['cancel_token']);
-        self::assertStringContainsString('order_id=BAG-1001', (string) ($savedAttempt['cancel_url'] ?? ''));
-        self::assertStringContainsString('cancel_token=' . $savedAttempt['cancel_token'], (string) ($savedAttempt['cancel_url'] ?? ''));
-        self::assertStringContainsString(
-            'https://checkout.paymos.io/invoice/inv_bagisto_1001?returnUrl=https%3A%2F%2Fstore.example%2Fpaymos%2Freturn',
-            $redirectResp->getTargetUrl()
-        );
-        self::assertStringContainsString(
-            'cancelUrl=' . rawurlencode((string) $savedAttempt['cancel_url']),
-            $redirectResp->getTargetUrl()
-        );
-        self::assertTrue(BagistoTestRegistry::$cartDeactivated);
-        self::assertCount(1, $apiCalls);
-        self::assertSame('POST', $apiCalls[0]['method']);
-        self::assertArrayHasKey('Authorization', $apiCalls[0]['headers']);
-        $postBody = json_decode($apiCalls[0]['body'], true, 32, JSON_THROW_ON_ERROR);
-        self::assertSame('BAG-1001', $postBody['external_order_id']);
-        self::assertSame('49.00', $postBody['amount']);
-        self::assertSame('USD', $postBody['currency']);
-        self::assertCount(1, $postBody['products']);
-
-        // 2. Signed invoice.paid webhook performs GET reverse-verification and invoices Bagisto order ONCE
-        $paidBody = json_encode([
-            'event_id'    => 'evt_bag_paid_1',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_bagisto_1001',
-                'project_id' => 'prj_bagisto_1',
-                'status'     => 'paid',
-                'is_test'    => true,
-                'order'      => ['external_id' => 'BAG-1001', 'amount' => '49.00', 'currency' => 'USD'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $paidSig = WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $paidBody);
-        $paidReq = new Request('POST', ['Content-Type' => 'application/json; charset=utf-8', 'X-Webhook-Signature' => $paidSig], $paidBody);
-
-        $paidResp = $controller->webhook($paidReq);
-        self::assertSame(200, $paidResp->getStatusCode());
-        self::assertCount(2, $apiCalls); // POST /v1/invoices + GET /v1/invoices/inv_bagisto_1001
-        self::assertSame('GET', $apiCalls[1]['method']);
-        self::assertCount(1, $invoiceRepo->createdInvoices);
-        $order = $orderRepo->find('BAG-1001');
-        self::assertNotNull($order);
-        self::assertSame('processing', $order->status);
-
-        // 3. Duplicate event_id is idempotent (no second GET and no second Bagisto invoice)
-        $dupResp = $controller->webhook($paidReq);
-        self::assertSame(200, $dupResp->getStatusCode());
-        self::assertCount(2, $apiCalls);
-        self::assertCount(1, $invoiceRepo->createdInvoices);
-
-        // 4. Terminal status is monotonic: subsequent invoice.expired MUST NOT regress 'paid'
-        $expiredBody = json_encode([
-            'event_id'    => 'evt_bag_exp_after_paid',
-            'event_type'  => 'invoice.expired',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_bagisto_1001',
-                'project_id' => 'prj_bagisto_1',
-                'status'     => 'expired',
-                'is_test'    => true,
-                'order'      => ['external_id' => 'BAG-1001', 'amount' => '49.00', 'currency' => 'USD'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $expReq = new Request(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $expiredBody)],
-            $expiredBody
-        );
-        $expResp = $controller->webhook($expReq);
-        self::assertSame(200, $expResp->getStatusCode());
-        self::assertSame('processing', $order->status);
-
-        // 5. invoice.paid_late: note-only, ZERO GET reverse-verification calls, order not reopened
-        $callsBeforeLate = count($apiCalls);
-        $lateBody = json_encode([
-            'event_id'    => 'evt_bag_paid_late_1',
-            'event_type'  => 'invoice.paid_late',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_bagisto_1001',
-                'project_id' => 'prj_bagisto_1',
-                'is_test'    => true,
-                'order'      => ['external_id' => 'BAG-1001', 'amount' => '49.00', 'currency' => 'USD'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $lateReq = new Request(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $lateBody)],
-            $lateBody
-        );
-        $lateResp = $controller->webhook($lateReq);
-        self::assertSame(200, $lateResp->getStatusCode());
-        self::assertCount($callsBeforeLate, $apiCalls, 'invoice.paid_late MUST NOT call GET /v1/invoices/{id}.');
-        self::assertCount(1, $invoiceRepo->createdInvoices);
-        $comments = $orderRepo->comments[$order->id] ?? [];
-        self::assertNotEmpty($comments);
-        self::assertStringContainsString('Late payment notification', end($comments));
-
-        // 6. Full and overpayment refunds via POST /v1/refunds without forbidden fields
-        $fullRefundResp = $controller->refund('BAG-1001', 'full');
-        self::assertSame(200, $fullRefundResp->getStatusCode());
-        $fullRefundData = json_decode($fullRefundResp->getContent(), true, 32, JSON_THROW_ON_ERROR);
-        self::assertSame('full', $fullRefundData['mode']);
-        self::assertSame('wdr_ref_full', $fullRefundData['withdrawal_id']);
-
-        $overRefundResp = $controller->refund('BAG-1001', 'overpayment');
-        self::assertSame(200, $overRefundResp->getStatusCode());
-        $overRefundData = json_decode($overRefundResp->getContent(), true, 32, JSON_THROW_ON_ERROR);
-        self::assertSame('overpayment', $overRefundData['mode']);
-
-        // R-9 regression: HTTP route invocation reads mode & external_order_id from Laravel Request input & JSON body
-        $httpFormRefundReq = new Request(
-            'POST',
-            ['Content-Type' => 'application/x-www-form-urlencoded'],
-            '',
-            [],
-            ['mode' => 'overpayment', 'external_order_id' => 'bagisto-http-over-1']
-        );
-        $httpFormRefundResp = $controller->refund('BAG-1001', null, null, $httpFormRefundReq);
-        self::assertSame(200, $httpFormRefundResp->getStatusCode());
-        $httpFormRefundData = json_decode($httpFormRefundResp->getContent(), true, 32, JSON_THROW_ON_ERROR);
-        self::assertSame('overpayment', $httpFormRefundData['mode']);
-        self::assertSame('bagisto-http-over-1', $httpFormRefundData['external_order_id']);
-
-        // Also via global Laravel request() helper when route calls refund($orderId) with JSON body
-        BagistoTestRegistry::$currentRequest = new Request(
-            'POST',
-            ['Content-Type' => 'application/json'],
-            json_encode(['mode' => 'overpayment', 'external_order_id' => 'bagisto-json-over-2'], JSON_THROW_ON_ERROR)
-        );
-        $httpJsonRefundResp = $controller->refund('BAG-1001');
-        BagistoTestRegistry::$currentRequest = null;
-        self::assertSame(200, $httpJsonRefundResp->getStatusCode());
-        $httpJsonRefundData = json_decode($httpJsonRefundResp->getContent(), true, 32, JSON_THROW_ON_ERROR);
-        self::assertSame('overpayment', $httpJsonRefundData['mode']);
-        self::assertSame('bagisto-json-over-2', $httpJsonRefundData['external_order_id']);
-
-        $badRefundResp = $controller->refund('BAG-1001', 'partial');
-        self::assertSame(400, $badRefundResp->getStatusCode());
-
-        // 7. Signed withdrawal.completed (type = refund) adds refund note via canonical wire paths
-        $refundWebhookBody = json_encode([
-            'event_id'    => 'evt_bag_refund_done_1',
-            'event_type'  => 'withdrawal.completed',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'withdrawal_id'     => 'wdr_ref_full',
-                'invoice_id'        => 'inv_bagisto_1001',
-                'external_order_id' => 'bagisto-refund-BAG-1001-full',
-                'type'              => 'refund',
-                'status'            => 'completed',
-                'amount'            => '49.00',
-                'currency'          => 'USDT',
-                'is_test'           => true,
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $refundWebhookReq = new Request(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $refundWebhookBody)],
-            $refundWebhookBody
-        );
-        $refundWebhookResp = $controller->webhook($refundWebhookReq);
-        self::assertSame(200, $refundWebhookResp->getStatusCode());
-        $allComments = $orderRepo->comments[$order->id] ?? [];
-        self::assertStringContainsString('Paymos refund wdr_ref_full (completed): 49.00 USDT', end($allComments));
-
-        // 8. Browser return redirect never mutates order status
-        $returnResp = $controller->handleReturn(new Request('GET', [], '', ['status' => 'paid']));
-        self::assertInstanceOf(RedirectResponse::class, $returnResp);
-        self::assertSame(302, $returnResp->getStatusCode());
+        self::assertFalse($gateway->isAvailable());
     }
 
-    public function testControllerCancelRespectsCancellableStatusAndLiveBlocksSandboxWebhook(): void
+    public function testCheckoutRedirectCrashRecoveryProductsAndReplacement(): void
     {
-        $orderRepo = new OrderRepository();
-        $invoiceRepo = new InvoiceRepository($orderRepo);
-        $store = new FileStateStore($this->tempDir . '/cancel-state.json');
+        $db = new InMemoryDbDriver();
+        $clock = static fn (): int => self::NOW;
+        (new CredentialStore($db, null, $clock))->saveCredentials($this->sampleCredentials());
 
-        $cancelToken = bin2hex(random_bytes(32));
-        $openOrder = $orderRepo->create(['increment_id' => 'BAG-OPEN-1', 'cart_currency_code' => 'USD', 'grand_total' => 20.00]);
-        $store->saveOrderAttempt('BAG-OPEN-1', [
-            'order_id'          => $openOrder->id,
-            'external_order_id' => 'BAG-OPEN-1',
-            'invoice_id'        => 'inv_open_1',
-            'is_test'           => false,
-            'project_id'        => 'prj_live_shop',
-            'amount'            => '20.00',
-            'currency'          => 'USD',
-            'status'            => 'awaiting_client',
-            'cancel_token'      => $cancelToken,
-            'customer_id'       => '42',
-            'manual_review'     => false,
-            'notes'             => [],
+        $transport = new MockTransport([
+            new HttpResponse(200, (string) json_encode([
+                'invoice_id' => 'inv_bagisto_checkout_1',
+                'payment_url' => 'https://checkout.paymos.io/invoice/inv_bagisto_checkout_1',
+                'status' => 'created',
+                'expires_at' => self::NOW + 3600,
+            ]), ['content-type' => 'application/json']),
         ]);
 
-        $cancelledPaths = [];
-        $liveClient = new PaymosClient(
-            'pk_live_shop_1',
-            'sk_live_shop_1',
-            'prj_live_shop',
-            Constants::API_BASE_URL,
-            15,
-            static function (string $method, string $url) use (&$cancelledPaths): array {
-                $cancelledPaths[] = $method . ' ' . $url;
-
-                return ['status' => 200, 'body' => '{"invoice_id":"inv_open_1","status":"cancelled"}'];
-            },
-            static fn(): int => self::NOW
-        );
-
-        $controller = new PaymosController(
-            $orderRepo,
-            $invoiceRepo,
-            $store,
-            $liveClient,
-            [
-                'environment'    => 'live',
-                'project_id'     => 'prj_live_shop',
-                'api_key'        => 'pk_live_shop_1',
-                'api_secret'     => 'sk_live_shop_1',
-                'webhook_secret' => self::WEBHOOK_SECRET,
-            ],
-            static fn(): int => self::NOW
-        );
-
-        // Live controller blocks signed sandbox webhook -> 200 + manual_review + 0 Bagisto invoices created
-        $sandboxHookBody = json_encode([
-            'event_id'    => 'evt_sbx_against_live_bagisto',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_open_1',
-                'project_id' => 'prj_live_shop',
-                'is_test'    => true,
-                'order'      => ['external_id' => 'BAG-OPEN-1', 'amount' => '20.00', 'currency' => 'USD'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $sbxReq = new Request(
-            'POST',
-            ['Content-Type' => 'application/json; charset=utf-8', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::WEBHOOK_SECRET, self::NOW, $sandboxHookBody)],
-            $sandboxHookBody
-        );
-        $sbxResp = $controller->webhook($sbxReq);
-        self::assertSame(200, $sbxResp->getStatusCode());
-        self::assertCount(0, $invoiceRepo->createdInvoices);
-        self::assertSame('pending', $openOrder->status);
-
-        // Webhook with GET returns 405 Method Not Allowed with Allow: POST and sets explicit http_response_code
-        $getResp = $controller->webhook(new Request('GET'));
-        self::assertSame(405, $getResp->getStatusCode());
-        self::assertSame('POST', $getResp->headers->get('Allow'));
-        self::assertSame(405, http_response_code());
-
-        // R-2 regression (a): Unauthenticated GET /paymos/cancel?order_id=... without token MUST NOT cancel
-        $unauthResp = $controller->cancel(new Request('GET', [], '', ['order_id' => 'BAG-OPEN-1']));
-        self::assertSame(403, $unauthResp->getStatusCode());
-        self::assertCount(0, $cancelledPaths);
-        self::assertSame('pending', $openOrder->status);
-
-        // Wrong cancel_token MUST NOT cancel
-        $wrongTokenResp = $controller->cancel(new Request('GET', [], '', [
-            'order_id'     => 'BAG-OPEN-1',
-            'cancel_token' => str_repeat('0', 64),
-        ]));
-        self::assertSame(403, $wrongTokenResp->getStatusCode());
-        self::assertCount(0, $cancelledPaths);
-        self::assertSame('pending', $openOrder->status);
-
-        // Different authenticated customer MUST NOT cancel even with matching cancel_token
-        $wrongOwnerResp = $controller->cancel(new Request(
-            'GET',
-            [],
-            '',
-            ['order_id' => 'BAG-OPEN-1', 'cancel_token' => $cancelToken],
-            [],
-            (object) ['id' => 99]
-        ));
-        self::assertSame(403, $wrongOwnerResp->getStatusCode());
-        self::assertCount(0, $cancelledPaths);
-        self::assertSame('pending', $openOrder->status);
-
-        // R-2 regression (b): Valid cancel_token (and matching customer) cancels awaiting_client properly
-        $cancelResp = $controller->cancel(new Request(
-            'GET',
-            [],
-            '',
-            ['order_id' => 'BAG-OPEN-1', 'cancel_token' => $cancelToken],
-            [],
-            (object) ['id' => 42]
-        ));
-        self::assertInstanceOf(RedirectResponse::class, $cancelResp);
-        self::assertSame(302, $cancelResp->getStatusCode());
-        self::assertCount(1, $cancelledPaths);
-        self::assertStringContainsString('/v1/invoices/inv_open_1/cancel', $cancelledPaths[0]);
-        self::assertSame('canceled', $openOrder->status);
-
-        // Replaying the consumed cancel_token after cancellation is rejected with 403 and does NOT call API again
-        $replayCancelResp = $controller->cancel(new Request('GET', [], '', [
-            'order_id'     => 'BAG-OPEN-1',
-            'cancel_token' => $cancelToken,
-        ]));
-        self::assertSame(403, $replayCancelResp->getStatusCode());
-        self::assertCount(1, $cancelledPaths);
-    }
-
-    public function testRedirectRejectsMismatchedInvoiceEnvironmentBeforePersistingOrRedirecting(): void
-    {
-        $orderRepo = new OrderRepository();
-        $invoiceRepo = new InvoiceRepository($orderRepo);
-        $store = new FileStateStore($this->tempDir . '/env-mismatch-redirect.json');
-
-        // Sandbox client (pk_test_*) receives an invoice claiming is_test=false (live)
-        $mismatchedClient = new PaymosClient(
-            'pk_test_envcheck',
-            'sk_test_envcheck',
-            'prj_envcheck',
-            Constants::API_BASE_URL,
-            15,
-            static fn(): array => [
-                'status' => 201,
-                'body'   => json_encode([
-                    'invoice_id'  => 'inv_env_bad_1',
-                    'project_id'  => 'prj_envcheck',
-                    'status'      => 'awaiting_client',
-                    'is_test'     => false,
-                    'payment_url' => 'https://checkout.paymos.io/invoice/inv_env_bad_1',
-                ], JSON_THROW_ON_ERROR),
-            ],
-            static fn(): int => self::NOW
-        );
-
         BagistoTestRegistry::$cart = (object) [
-            'id'                 => 88,
+            'id' => 55,
+            'customer_id' => 9,
             'cart_currency_code' => 'USD',
-            'grand_total'        => 35.00,
+            'grand_total' => 75.00,
+            'items' => [
+                (object) ['id' => 1, 'name' => 'VPS Plan', 'sku' => 'VPS-1', 'quantity' => 1, 'price' => 50.00],
+                (object) ['id' => 2, 'name' => 'Dedicated IP', 'sku' => 'IP-1', 'quantity' => 1, 'price' => 25.00],
+            ],
         ];
 
-        $controller = new PaymosController($orderRepo, $invoiceRepo, $store, $mismatchedClient, [], static fn(): int => self::NOW);
-        $resp = $controller->redirect(new Request('GET'));
+        $orderRepo = new OrderRepository();
+        $invoiceRepo = new InvoiceRepository($orderRepo);
+        $controller = new PaymosController($orderRepo, $invoiceRepo, $db, $transport, ['mode' => 'sandbox'], $clock);
 
-        self::assertSame(502, $resp->getStatusCode());
-        self::assertStringContainsString('environment_mismatch', $resp->getContent());
-        self::assertFalse(BagistoTestRegistry::$cartDeactivated);
-        self::assertNull($store->findOrderAttemptByInvoiceId('inv_env_bad_1'));
-    }
+        $response = $controller->redirect(new Request('GET'));
+        self::assertInstanceOf(RedirectResponse::class, $response);
+        self::assertSame('https://checkout.paymos.io/invoice/inv_bagisto_checkout_1', $response->getTargetUrl());
+        self::assertTrue(BagistoTestRegistry::$cartDeactivated);
 
-    public function testComposerJsonConformsToPackagistAndReleaseContract(): void
-    {
-        $raw = file_get_contents(dirname(__DIR__) . '/composer.json');
-        self::assertTrue(is_string($raw));
-        /** @var array<string, mixed> $composer */
-        $composer = json_decode($raw, true, 32, JSON_THROW_ON_ERROR);
+        // Verify products[] were sent to POST /v1/invoices
+        $reqBody = json_decode((string) $transport->requests()[0]['body'], true);
+        self::assertSame('75', $reqBody['amount']);
+        self::assertSame('USD', $reqBody['currency']);
+        self::assertCount(2, $reqBody['products']);
+        self::assertSame('VPS Plan', $reqBody['products'][0]['title']);
 
-        self::assertSame('paymos/bagisto-paymos', $composer['name']);
-        self::assertArrayNotHasKey('version', $composer);
-        self::assertSame('https://paymos.io', $composer['homepage']);
-        self::assertSame(['Paymos\\Bagisto\\Providers\\PaymosServiceProvider'], $composer['extra']['laravel']['providers']);
+        // Crash recovery & replacement test on CheckoutService directly
+        $config = Config::fromSettings(['mode' => 'sandbox'], $this->sampleCredentials());
+        $snapshots = new SnapshotStore($db, $clock);
 
-        self::assertSame(
-            [
-                'php'          => '>=8.1',
-                'ext-curl'     => '*',
-                'ext-hash'     => '*',
-                'ext-json'     => '*',
-                'ext-mbstring' => '*',
-            ],
-            $composer['require']
+        // Simulate interrupted STATUS_CREATING intent for order 2001
+        $snapshots->save([
+            'external_order_id' => 'bagisto_2001_0',
+            'paymos_invoice_id' => 'pending:bagisto_2001_0',
+            'platform_ref' => '2001',
+            'amount' => '20.00',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'payment_url' => '',
+            'status' => SnapshotStore::STATUS_CREATING,
+            'renewal_attempt' => 0,
+        ]);
+
+        $replayTransport = new MockTransport([
+            // Replay POST recovers existing invoice
+            new HttpResponse(200, (string) json_encode([
+                'invoice_id' => 'inv_recovered_2001',
+                'payment_url' => 'https://checkout.paymos.io/invoice/inv_recovered_2001',
+                'status' => 'created',
+                'expires_at' => self::NOW + 3600,
+            ]), ['content-type' => 'application/json']),
+            // keepsExistingInvoice GET check
+            new HttpResponse(200, (string) json_encode([
+                'invoice_id' => 'inv_recovered_2001',
+                'status' => 'created',
+                'expires_at' => self::NOW + 3600,
+            ]), ['content-type' => 'application/json']),
+        ]);
+        $checkout = new CheckoutService(
+            $config,
+            $snapshots,
+            static fn (string $env, Config $cfg): Client => new Client($cfg->clientConfig($env), $replayTransport, $clock),
+            $clock
         );
-        self::assertArrayHasKey('bagisto/bagisto', $composer['suggest']);
-        self::assertArrayHasKey('laravel/framework', $composer['suggest']);
+        $recovered = $checkout->createCheckout([
+            'platform_ref' => '2001',
+            'amount' => '20.00',
+            'currency' => 'USD',
+        ]);
+        self::assertSame('inv_recovered_2001', $recovered['invoice_id']);
+        self::assertTrue($recovered['reused']);
+
+        // Replacement blocked if existing invoice was already paid!
+        $blockedTransport = new MockTransport([
+            new HttpResponse(409, (string) json_encode(['detail' => 'Cannot cancel paid invoice']), ['content-type' => 'application/json']),
+            new HttpResponse(200, (string) json_encode([
+                'invoice_id' => 'inv_recovered_2001',
+                'status' => 'paid',
+                'is_test' => true,
+            ]), ['content-type' => 'application/json']),
+        ]);
+        $checkoutBlocked = new CheckoutService(
+            $config,
+            $snapshots,
+            static fn (string $env, Config $cfg): Client => new Client($cfg->clientConfig($env), $blockedTransport, $clock),
+            $clock
+        );
+        $blocked = false;
+        try {
+            $checkoutBlocked->createCheckout([
+                'platform_ref' => '2001',
+                'amount' => '30.00',
+                'currency' => 'USD',
+            ]);
+        } catch (InvoiceReplacementBlockedException $e) {
+            $blocked = true;
+        }
+        self::assertTrue($blocked);
     }
 
-    private function removeDir(string $dir): void
+    public function testAdminEndpointsEnforceAuthAndCsrfAndConnectFlowWorks(): void
     {
-        if (!is_dir($dir)) {
-            return;
-        }
-        $entries = scandir($dir);
-        if (is_array($entries)) {
-            foreach ($entries as $entry) {
-                if ($entry === '.' || $entry === '..') {
-                    continue;
+        $db = new InMemoryDbDriver();
+        $clock = static fn (): int => self::NOW;
+        BagistoTestRegistry::$csrfToken = 'csrf_secret_token_abc';
+
+        $transport = new MockTransport([
+            new HttpResponse(200, (string) json_encode([
+                'device_code' => 'dev_ctrl_1',
+                'user_code' => 'CTRL-1111',
+                'verification_uri_complete' => 'https://app.paymos.io/connect/cms?user_code=CTRL-1111',
+                'expires_in' => 600,
+                'interval' => 5,
+            ]), ['content-type' => 'application/json']),
+            new HttpResponse(200, (string) json_encode([
+                'paymos_config' => [
+                    'plugin' => 'bagisto',
+                    'source_url' => 'https://store.example',
+                    'environments' => $this->sampleCredentials(),
+                ],
+            ]), ['content-type' => 'application/json']),
+        ]);
+
+        $controller = new PaymosController(null, null, $db, $transport, ['mode' => 'sandbox'], $clock);
+
+        // Unauthenticated -> 403
+        BagistoTestRegistry::$adminAuthenticated = false;
+        $r403 = $controller->connectStart(new Request('POST', ['X-CSRF-TOKEN' => 'csrf_secret_token_abc']));
+        self::assertSame(403, $r403->getStatusCode());
+
+        // Authenticated admin with missing/wrong CSRF -> 419
+        BagistoTestRegistry::$adminAuthenticated = true;
+        $r419 = $controller->connectStart(new Request('POST', ['X-CSRF-TOKEN' => 'wrong_token']));
+        self::assertSame(419, $r419->getStatusCode());
+
+        // Valid admin + CSRF -> start, poll, status, disconnect
+        $rStart = $controller->connectStart(new Request('POST', ['X-CSRF-TOKEN' => 'csrf_secret_token_abc']));
+        self::assertSame(200, $rStart->getStatusCode());
+        self::assertSame('CTRL-1111', json_decode($rStart->getContent(), true)['user_code'] ?? null);
+
+        $rPoll = $controller->connectPoll(new Request('POST', ['X-CSRF-TOKEN' => 'csrf_secret_token_abc']));
+        self::assertSame(200, $rPoll->getStatusCode());
+        self::assertSame('connected', json_decode($rPoll->getContent(), true)['status'] ?? null);
+
+        $rStatus = $controller->connectStatus(new Request('GET'));
+        self::assertSame(200, $rStatus->getStatusCode());
+        $statusData = json_decode($rStatus->getContent(), true);
+        self::assertTrue($statusData['connected'] ?? false);
+        self::assertStringNotContainsString(self::SANDBOX_API_SECRET, $rStatus->getContent());
+
+        $rDisc = $controller->connectDisconnect(new Request('POST', ['X-CSRF-TOKEN' => 'csrf_secret_token_abc']));
+        self::assertSame(200, $rDisc->getStatusCode());
+        self::assertSame([], $controller->getCredentialStore()->loadCredentials());
+    }
+
+    public function testReconcilerSettlesUnpaidAndRespectsThrottle(): void
+    {
+        $now = self::NOW;
+        $clock = static function () use (&$now): int {
+            return $now;
+        };
+        $db = new InMemoryDbDriver();
+        (new CredentialStore($db, null, $clock))->saveCredentials($this->sampleCredentials());
+
+        $orderRepo = new OrderRepository();
+        $invoiceRepo = new InvoiceRepository($orderRepo);
+        $order = $orderRepo->create([
+            'grand_total' => 42.00,
+            'cart_currency_code' => 'USD',
+            'items' => [(object) ['id' => 1, 'name' => 'Plan', 'quantity' => 1]],
+        ]);
+
+        (new SnapshotStore($db, $clock))->save([
+            'external_order_id' => 'bagisto_' . $order->id . '_0',
+            'paymos_invoice_id' => 'inv_rec_1',
+            'platform_ref' => (string) $order->id,
+            'amount' => '42.00',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_rec_1',
+            'status' => 'created',
+            'created_at' => $now - 60,
+            'updated_at' => $now - 60,
+        ]);
+
+        $transport = new MockTransport([
+            new HttpResponse(200, (string) json_encode([
+                'invoice_id' => 'inv_rec_1',
+                'project_id' => self::SANDBOX_PROJECT_ID,
+                'status' => 'paid',
+                'is_test' => true,
+                'order' => [
+                    'external_id' => 'bagisto_' . $order->id . '_0',
+                    'amount' => '42.00',
+                    'currency' => 'USD',
+                ],
+                'payment' => [
+                    'transfers' => [['status' => 'confirmed', 'tx_hash' => '0xtx_reconciled']],
+                ],
+            ]), ['content-type' => 'application/json']),
+            // RefundDiscovery empty pages for sandbox + live
+            new HttpResponse(200, (string) json_encode(['items' => [], 'next_cursor' => null]), ['content-type' => 'application/json']),
+            new HttpResponse(200, (string) json_encode(['items' => [], 'next_cursor' => null]), ['content-type' => 'application/json']),
+        ]);
+
+        $controller = new PaymosController($orderRepo, $invoiceRepo, $db, $transport, ['mode' => 'sandbox'], $clock);
+        $result1 = $controller->runScheduledReconciliation(false);
+        self::assertSame(1, $result1['invoices']);
+        self::assertSame('processing', $orderRepo->find($order->id)->status);
+        self::assertCount(1, $invoiceRepo->createdInvoices);
+
+        // Within throttle window (600s - 30s jitter) -> 0 invoices processed
+        $now += 100;
+        $transport2 = new MockTransport([
+            new HttpResponse(200, (string) json_encode(['items' => [], 'next_cursor' => null]), ['content-type' => 'application/json']),
+            new HttpResponse(200, (string) json_encode(['items' => [], 'next_cursor' => null]), ['content-type' => 'application/json']),
+        ]);
+        $controller->setTransport($transport2);
+        $result2 = $controller->runScheduledReconciliation(false);
+        self::assertSame(0, $result2['invoices']);
+    }
+
+    public function testAsyncSafeFullAndOverpaymentRefundsAndUnmanagedFieldRejection(): void
+    {
+        $db = new InMemoryDbDriver();
+        $clock = static fn (): int => self::NOW;
+        (new CredentialStore($db, null, $clock))->saveCredentials($this->sampleCredentials());
+
+        $orderRepo = new OrderRepository();
+        $invoiceRepo = new InvoiceRepository($orderRepo);
+        $order = $orderRepo->create([
+            'grand_total' => 80.00,
+            'cart_currency_code' => 'USD',
+            'items' => [(object) ['id' => 1, 'name' => 'License', 'quantity' => 1]],
+        ]);
+        $order->status = 'processing';
+        $order->invoiced = true;
+
+        $snapshots = new SnapshotStore($db, $clock);
+        $snapshots->save([
+            'external_order_id' => 'bagisto_' . $order->id . '_0',
+            'paymos_invoice_id' => 'inv_ref_1',
+            'platform_ref' => (string) $order->id,
+            'amount' => '80.00',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ref_1',
+            'transaction_id' => '0xtx_orig_80',
+            'status' => 'paid_over',
+            'created_at' => self::NOW,
+            'updated_at' => self::NOW,
+        ]);
+
+        $invoiceData = [
+            'invoice_id' => 'inv_ref_1',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'status' => 'paid_over',
+            'is_test' => true,
+            'order' => ['external_id' => 'bagisto_' . $order->id . '_0', 'amount' => '80.00', 'currency' => 'USD'],
+            'refund_summary' => [
+                'can_refund_full' => true,
+                'can_refund_overpayment' => true,
+                'full_refund_amount' => '80.00',
+                'overpayment_refund_amount' => '5.00',
+            ],
+        ];
+
+        $sandboxProjectId = self::SANDBOX_PROJECT_ID;
+        $orderExtId = 'bagisto_' . $order->id . '_0';
+        $dynamicTransport = new class ($sandboxProjectId, $orderExtId) implements TransportInterface {
+            public string $lastExternalOrderId = '';
+            private string $phase = 'signed';
+            private string $projectId;
+            private string $orderExtId;
+
+            public function __construct(string $projectId, string $orderExtId)
+            {
+                $this->projectId = $projectId;
+                $this->orderExtId = $orderExtId;
+            }
+
+            public function setCompleted(): void
+            {
+                $this->phase = 'completed';
+            }
+
+            public function request($method, $url, array $headers, $body, $timeoutSeconds)
+            {
+                if (strtoupper((string) $method) === 'POST' && str_contains((string) $url, '/v1/refunds')) {
+                    $decoded = json_decode((string) $body, true);
+                    if (is_array($decoded) && isset($decoded['external_order_id'])) {
+                        $this->lastExternalOrderId = (string) $decoded['external_order_id'];
+                    }
+                    $wdrId = ($decoded['mode'] ?? '') === 'overpayment' ? 'wdr_over_1' : 'wdr_full_1';
+                    return new HttpResponse(200, (string) json_encode([
+                        'withdrawal_id' => $wdrId,
+                        'status' => 'created',
+                    ]), ['content-type' => 'application/json']);
                 }
-                $full = $dir . '/' . $entry;
-                if (is_dir($full)) {
-                    $this->removeDir($full);
-                } else {
-                    @unlink($full);
+                if (strtoupper((string) $method) === 'GET' && str_contains((string) $url, '/v1/refunds/')) {
+                    $isOver = str_contains((string) $url, 'wdr_over_1');
+                    return new HttpResponse(200, (string) json_encode([
+                        'withdrawal_id' => $isOver ? 'wdr_over_1' : 'wdr_full_1',
+                        'invoice_id' => 'inv_ref_1',
+                        'project_id' => $this->projectId,
+                        'mode' => $isOver ? 'overpayment' : 'full',
+                        'external_order_id' => $this->lastExternalOrderId,
+                        'status' => $this->phase,
+                        'amount' => $isOver ? '5.00' : '80.00',
+                        'currency' => 'USDT',
+                        'network' => 'trc20',
+                        'first_sender' => 'TSenderWallet111',
+                        'is_test' => true,
+                    ]), ['content-type' => 'application/json']);
                 }
+
+                return new HttpResponse(200, (string) json_encode([
+                    'invoice_id' => 'inv_ref_1',
+                    'project_id' => $this->projectId,
+                    'status' => 'paid_over',
+                    'is_test' => true,
+                    'order' => ['external_id' => $this->orderExtId, 'amount' => '80.00', 'currency' => 'USD'],
+                    'refund_summary' => [
+                        'can_refund_full' => true,
+                        'can_refund_overpayment' => true,
+                        'full_refund_amount' => '80.00',
+                        'overpayment_refund_amount' => '5.00',
+                    ],
+                ]), ['content-type' => 'application/json']);
+            }
+        };
+
+        BagistoTestRegistry::$adminAuthenticated = true;
+        BagistoTestRegistry::$csrfToken = 'csrf_refund_tok';
+
+        $controller = new PaymosController($orderRepo, $invoiceRepo, $db, $dynamicTransport, ['mode' => 'sandbox'], $clock);
+
+        // Reject unmanaged field (`destination_address`) before any API call!
+        $badReq = new Request('POST', ['X-CSRF-TOKEN' => 'csrf_refund_tok'], (string) json_encode([
+            'order_id' => (string) $order->id,
+            'mode' => 'full',
+            'request_token' => RefundIntentStore::uuid(),
+            'destination_address' => 'TAttackerWallet',
+        ]));
+        $badResp = $controller->refundSubmit($badReq);
+        self::assertSame(409, $badResp->getStatusCode());
+        self::assertSame('refund_managed_input_only', json_decode($badResp->getContent(), true)['reason'] ?? null);
+
+        // Panel shows both full and overpayment modes + RefundCopy labels
+        $panelResp = $controller->refundPanel(new Request('GET'), $order->id);
+        self::assertSame(200, $panelResp->getStatusCode());
+        $panel = json_decode($panelResp->getContent(), true);
+        self::assertContains(RefundStates::FULL, $panel['available_modes']);
+        self::assertContains(RefundStates::OVERPAYMENT, $panel['available_modes']);
+        self::assertArrayHasKey('refund_copy', $panel);
+
+        // Submit overpayment refund: while processing, order remains processing and projection is pending/none
+        $overResp = $controller->refundSubmit(new Request('POST', ['X-CSRF-TOKEN' => 'csrf_refund_tok'], (string) json_encode([
+            'order_id' => (string) $order->id,
+            'mode' => 'overpayment',
+            'request_token' => $panel['tokens'][RefundStates::OVERPAYMENT],
+        ])));
+        self::assertSame(200, $overResp->getStatusCode());
+        $overData = json_decode($overResp->getContent(), true);
+        self::assertSame('processing', $overData['cash_state']);
+        self::assertNotSame('applied', $overData['projection_state']);
+        self::assertSame('processing', $orderRepo->find($order->id)->status);
+
+        // Complete overpayment via signed withdrawal.completed webhook -> note-only, order stays processing (paid)
+        $dynamicTransport->setCompleted();
+        $whOverBody = (string) json_encode([
+            'event_id' => 'evt_wdr_over_done',
+            'event_type' => 'withdrawal.completed',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => [
+                'type' => 'refund',
+                'withdrawal_id' => 'wdr_over_1',
+                'invoice_id' => 'inv_ref_1',
+                'project_id' => self::SANDBOX_PROJECT_ID,
+                'mode' => 'overpayment',
+                'is_test' => true,
+            ],
+        ]);
+        $whOverSig = 't=' . self::NOW . ',v1=' . hash_hmac('sha256', self::NOW . '.' . $whOverBody, self::SANDBOX_WEBHOOK_SECRET);
+        $whOverResp = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $whOverSig], $whOverBody));
+        self::assertSame(200, $whOverResp->getStatusCode());
+        self::assertSame('processing', $orderRepo->find($order->id)->status);
+        $overIntent = $controller->getRefundIntentStore()->getIntent($overData['operation_id']);
+        self::assertSame(RefundStates::COMPLETED, $overIntent->cashState());
+        self::assertSame(RefundStates::PROJECTION_APPLIED, $overIntent->projectionState());
+
+        // Now submit FULL refund while processing: MUST NOT close Bagisto order prematurely!
+        $dynamicTransport2 = new class ($sandboxProjectId, $orderExtId) implements TransportInterface {
+            public string $lastExternalOrderId = '';
+            public string $phase = 'signed';
+            private string $projectId;
+            private string $orderExtId;
+
+            public function __construct(string $projectId, string $orderExtId)
+            {
+                $this->projectId = $projectId;
+                $this->orderExtId = $orderExtId;
+            }
+
+            public function request($method, $url, array $headers, $body, $timeoutSeconds)
+            {
+                if (strtoupper((string) $method) === 'POST' && str_contains((string) $url, '/v1/refunds')) {
+                    $decoded = json_decode((string) $body, true);
+                    $this->lastExternalOrderId = (string) ($decoded['external_order_id'] ?? '');
+                    return new HttpResponse(200, (string) json_encode(['withdrawal_id' => 'wdr_full_1', 'status' => 'created']), ['content-type' => 'application/json']);
+                }
+                if (strtoupper((string) $method) === 'GET' && str_contains((string) $url, '/v1/refunds/')) {
+                    return new HttpResponse(200, (string) json_encode([
+                        'withdrawal_id' => 'wdr_full_1',
+                        'invoice_id' => 'inv_ref_1',
+                        'project_id' => $this->projectId,
+                        'mode' => 'full',
+                        'external_order_id' => $this->lastExternalOrderId,
+                        'status' => $this->phase,
+                        'amount' => '80.00',
+                        'currency' => 'USDT',
+                        'network' => 'trc20',
+                        'first_sender' => 'TSenderWallet111',
+                        'is_test' => true,
+                    ]), ['content-type' => 'application/json']);
+                }
+                return new HttpResponse(200, (string) json_encode([
+                    'invoice_id' => 'inv_ref_1',
+                    'project_id' => $this->projectId,
+                    'status' => 'paid_over',
+                    'is_test' => true,
+                    'order' => ['external_id' => $this->orderExtId, 'amount' => '80.00', 'currency' => 'USD'],
+                    'refund_summary' => [
+                        'can_refund_full' => true,
+                        'can_refund_overpayment' => false,
+                        'full_refund_amount' => '80.00',
+                    ],
+                ]), ['content-type' => 'application/json']);
+            }
+        };
+        $controller->setTransport($dynamicTransport2);
+
+        $fullResp = $controller->refundSubmit(new Request('POST', ['X-CSRF-TOKEN' => 'csrf_refund_tok'], (string) json_encode([
+            'order_id' => (string) $order->id,
+            'mode' => 'full',
+            'request_token' => RefundIntentStore::uuid(),
+        ])));
+        self::assertSame(200, $fullResp->getStatusCode());
+        $fullData = json_decode($fullResp->getContent(), true);
+        self::assertSame('processing', $fullData['cash_state']);
+        // Async-safe guarantee: order is STILL processing, NOT closed!
+        self::assertSame('processing', $orderRepo->find($order->id)->status);
+
+        // Once Paymos completes -> refundCheck triggers fresh GET -> Bagisto order becomes closed once!
+        $dynamicTransport2->phase = 'completed';
+        $checkResp = $controller->refundCheck(new Request('POST', ['X-CSRF-TOKEN' => 'csrf_refund_tok'], (string) json_encode([
+            'operation_id' => $fullData['operation_id'],
+        ])));
+        self::assertSame(200, $checkResp->getStatusCode());
+        self::assertSame('closed', $orderRepo->find($order->id)->status);
+        $fullIntent = $controller->getRefundIntentStore()->getIntent($fullData['operation_id']);
+        self::assertSame(RefundStates::COMPLETED, $fullIntent->cashState());
+        self::assertSame(RefundStates::PROJECTION_APPLIED, $fullIntent->projectionState());
+    }
+
+    public function testExternalFullRefundEnforcesAllFourContract2bIsolationConditions(): void
+    {
+        $db = new InMemoryDbDriver();
+        $clock = static fn (): int => self::NOW;
+        $credStore = new CredentialStore($db, null, $clock);
+        $credStore->saveCredentials($this->sampleCredentials());
+        $snapshots = new SnapshotStore($db, $clock);
+        $refundStore = new RefundIntentStore($db, $credStore, $clock);
+
+        $snapshots->save([
+            'external_order_id' => 'bagisto_500_0',
+            'paymos_invoice_id' => 'inv_ext_500',
+            'platform_ref' => '500',
+            'amount' => '50.00',
+            'currency' => 'USD',
+            'environment' => 'sandbox',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_ext_500',
+            'transaction_id' => '0xtx_500',
+            'status' => 'paid',
+            'created_at' => self::NOW,
+            'updated_at' => self::NOW,
+        ]);
+
+        $refundWire = [
+            'withdrawal_id' => 'wdr_ext_500',
+            'invoice_id' => 'inv_ext_500',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'mode' => 'full',
+            'external_order_id' => 'dash_ext_500',
+            'status' => 'completed',
+            'amount' => '50.00',
+            'currency' => 'USDT',
+            'network' => 'trc20',
+            'first_sender' => 'TSenderExt500',
+            'is_test' => true,
+        ];
+        $invoiceWire = [
+            'invoice_id' => 'inv_ext_500',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'status' => 'paid',
+            'is_test' => true,
+            'order' => ['external_id' => 'bagisto_500_0', 'amount' => '50.00', 'currency' => 'USD'],
+        ];
+        $signal = [
+            'withdrawal_id' => 'wdr_ext_500',
+            'invoice_id' => 'inv_ext_500',
+            'project_id' => self::SANDBOX_PROJECT_ID,
+            'mode' => 'full',
+            'external_order_id' => 'dash_ext_500',
+            'is_test' => true,
+        ];
+
+        $refundLocallyCalls = 0;
+        $makeAdapter = function (string $activeMode, ?string $txIdOverride = '0xtx_500') use ($db, $credStore, $snapshots, $refundStore, $refundWire, $invoiceWire, $clock, &$refundLocallyCalls): RefundAdapter {
+            $config = Config::fromSettings(['mode' => $activeMode], $this->sampleCredentials());
+            $transport = new MockTransport([
+                new HttpResponse(200, (string) json_encode($refundWire), ['content-type' => 'application/json']),
+                new HttpResponse(200, (string) json_encode($invoiceWire), ['content-type' => 'application/json']),
+            ]);
+            return new RefundAdapter(
+                $config,
+                $credStore,
+                $snapshots,
+                $refundStore,
+                static fn (string $env, Config $cfg): Client => new Client($cfg->clientConfig($env), $transport, $clock),
+                static function (string $cmd, array $input) use ($snapshots, $txIdOverride, &$refundLocallyCalls): array {
+                    if ($cmd === 'snapshot') {
+                        $snap = $snapshots->findByPaymosInvoiceId((string) ($input['paymos_invoice_id'] ?? 'inv_ext_500'));
+                        return [
+                            'order' => ['id' => '500', 'status' => 'processing', 'amount' => '50.00', 'currency' => 'USD'],
+                            'mapping' => $snap,
+                            'transaction' => ['order_id' => '500', 'transaction_id' => $txIdOverride, 'amount' => '50.00', 'currency' => 'USD'],
+                            'transaction_refunded' => false,
+                        ];
+                    }
+                    if ($cmd === 'refundLocally') {
+                        $refundLocallyCalls++;
+                    }
+                    return ['ok' => true];
+                },
+                static function (): void {
+                },
+                $clock
+            );
+        };
+
+        // Condition 1 fail: active mode is LIVE, refund is SANDBOX -> blocked!
+        $makeAdapter('live')->observeExternal($signal, 'sandbox');
+        self::assertSame(0, $refundLocallyCalls);
+
+        // Condition 4 fail: native transaction_id mismatch -> blocked!
+        $makeAdapter('sandbox', '0xtx_WRONG')->observeExternal($signal, 'sandbox');
+        self::assertSame(0, $refundLocallyCalls);
+
+        // Condition 3 fail: opposite-env paid snapshot exists for order 500 -> blocked!
+        $snapshots->save([
+            'external_order_id' => 'bagisto_500_live_conflict',
+            'paymos_invoice_id' => 'inv_live_500',
+            'platform_ref' => '500',
+            'amount' => '50.00',
+            'currency' => 'USD',
+            'environment' => 'live',
+            'project_id' => self::LIVE_PROJECT_ID,
+            'payment_url' => 'https://checkout.paymos.io/invoice/inv_live_500',
+            'transaction_id' => '0xtx_live_500',
+            'status' => 'paid',
+            'created_at' => self::NOW,
+            'updated_at' => self::NOW,
+        ]);
+        $makeAdapter('sandbox', '0xtx_500')->observeExternal($signal, 'sandbox');
+        self::assertSame(0, $refundLocallyCalls);
+
+        // Remove opposite-env conflict -> all 4 conditions pass -> projects locally once!
+        $db->deleteWhere(SnapshotStore::TABLE, ['external_order_id' => 'bagisto_500_live_conflict']);
+        $makeAdapter('sandbox', '0xtx_500')->observeExternal($signal, 'sandbox');
+        self::assertSame(1, $refundLocallyCalls);
+
+        // Hardening regression (R6): webhook payload > 1 MiB -> HTTP 413, missing CSRF token -> fail-closed HTTP 403
+        $hOrderRepo = new OrderRepository();
+        $hInvoiceRepo = new InvoiceRepository($hOrderRepo);
+        $hController = new PaymosController($hOrderRepo, $hInvoiceRepo, $db, new MockTransport([]), ['mode' => 'sandbox'], $clock);
+        $oversized = str_repeat('a', 1048577);
+        $resp413 = $hController->webhook(new Request('POST', ['X-Webhook-Signature' => 't=1,v1=deadbeef'], $oversized));
+        self::assertSame(413, $resp413->getStatusCode());
+
+        $prevCsrf = BagistoTestRegistry::$csrfToken;
+        $prevAdmin = BagistoTestRegistry::$adminAuthenticated;
+        $prevSession = $_SESSION ?? null;
+        try {
+            BagistoTestRegistry::$adminAuthenticated = true;
+            BagistoTestRegistry::$csrfToken = '';
+            $_SESSION = [];
+            $resp419 = $hController->connectStart(new Request('POST', [], (string) json_encode(['source_url' => 'https://store.example'])));
+            self::assertSame(419, $resp419->getStatusCode(), 'Missing CSRF token must fail closed with 419 (R6)');
+        } finally {
+            BagistoTestRegistry::$csrfToken = $prevCsrf;
+            BagistoTestRegistry::$adminAuthenticated = $prevAdmin;
+            if ($prevSession === null) {
+                unset($_SESSION);
+            } else {
+                $_SESSION = $prevSession;
             }
         }
-        @rmdir($dir);
+    }
+
+    public function testAllSixLocalesAndLocalizedReadmesConform(): void
+    {
+        $root = dirname(__DIR__);
+        $expectedLocales = ['en', 'ru', 'de', 'es', 'tr', 'zh-Hans'];
+        self::assertSame($expectedLocales, Translation::supportedLocales());
+
+        $enCatalog = Translation::catalog('en');
+        self::assertGreaterThan(30, count($enCatalog));
+
+        foreach ($expectedLocales as $locale) {
+            $catalog = Translation::catalog($locale);
+            self::assertSame(array_keys($enCatalog), array_keys($catalog), 'Key mismatch in locale ' . $locale);
+            if ($locale !== 'en') {
+                $differentCount = 0;
+                foreach ($enCatalog as $k => $v) {
+                    if ($catalog[$k] !== $v) {
+                        $differentCount++;
+                    }
+                }
+                self::assertGreaterThan(30, $differentCount, 'Locale ' . $locale . ' appears untranslated');
+            }
+        }
+
+        // Alias resolution + zh-Hant fallback to en
+        self::assertSame('zh-Hans', Translation::resolveLocale('zh-CN'));
+        self::assertSame('en', Translation::resolveLocale('zh-Hant'));
+        self::assertSame('en', Translation::resolveLocale('zh-TW'));
+        self::assertSame('ru', Translation::resolveLocale('ru_RU'));
+        self::assertSame('de', Translation::resolveLocale('de-AT'));
+        self::assertSame('es', Translation::resolveLocale('es-MX'));
+        self::assertSame('tr', Translation::resolveLocale('tr_TR'));
+
+        // 6 READMEs with > 500 bytes and bidirectional links
+        $enReadme = (string) file_get_contents($root . '/README.md');
+        self::assertGreaterThan(500, strlen($enReadme));
+        foreach (['README.ru.md', 'README.tr.md', 'README.zh-CN.md', 'README.de.md', 'README.es.md'] as $file) {
+            $path = $root . '/' . $file;
+            self::assertTrue(is_file($path), 'Missing localized README: ' . $file);
+            $content = (string) file_get_contents($path);
+            self::assertGreaterThan(500, strlen($content), $file . ' is shorter than 500 bytes');
+            self::assertNotSame(trim($enReadme), trim($content), $file . ' is an untranslated copy');
+            self::assertStringContainsString('(' . $file . ')', $enReadme, 'README.md missing link to ' . $file);
+            self::assertStringContainsString('(README.md)', $content, $file . ' missing back-link to README.md');
+        }
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    private function sampleCredentials(): array
+    {
+        return [
+            'sandbox' => [
+                'base_url' => 'https://api.paymos.io',
+                'api_key' => self::SANDBOX_API_KEY,
+                'api_secret' => self::SANDBOX_API_SECRET,
+                'project_id' => self::SANDBOX_PROJECT_ID,
+                'webhook_secret' => self::SANDBOX_WEBHOOK_SECRET,
+                'capabilities' => ['invoice_refunds_v1'],
+                'refund_contract_version' => 1,
+                'refunds_enabled' => true,
+            ],
+            'live' => [
+                'base_url' => 'https://api.paymos.io',
+                'api_key' => self::LIVE_API_KEY,
+                'api_secret' => self::LIVE_API_SECRET,
+                'project_id' => self::LIVE_PROJECT_ID,
+                'webhook_secret' => self::LIVE_WEBHOOK_SECRET,
+                'capabilities' => ['invoice_refunds_v1'],
+                'refund_contract_version' => 1,
+                'refunds_enabled' => true,
+            ],
+        ];
     }
 }

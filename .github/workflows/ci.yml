@@ -25,19 +25,20 @@ jobs:
         uses: shivammathur/setup-php@v2
         with:
           php-version: ${{ matrix.php }}
-          extensions: curl, hash, json, mbstring
+          extensions: curl, hash, json, mbstring, openssl, pdo, pdo_sqlite
+          tools: composer
           coverage: none
 
+      - name: Clone pinned paymos/php-sdk
+        run: git clone --depth 1 --branch v1.14.1 https://github.com/Paymos-labs/php-sdk.git "$RUNNER_TEMP/sdk"
+
       - name: Lint all PHP files
-        run: find src tests -type f -name '*.php' -print0 | xargs -0 -n1 php -l
+        run: find src lang tests -type f -name '*.php' -print0 | xargs -0 -n1 php -l
 
       - name: Validate composer.json
         run: composer validate --strict
 
-      - name: Run zero-dependency standalone test suite
+      - name: Run standalone test suite against paymos/php-sdk
+        env:
+          PAYMOS_SDK_SRC: ${{ runner.temp }}/sdk/src
         run: php tests/run.php
-
-      - name: Install dev dependencies and run PHPUnit
-        run: |
-          composer install --no-interaction --no-progress --prefer-dist
-          vendor/bin/phpunit --configuration phpunit.xml.dist

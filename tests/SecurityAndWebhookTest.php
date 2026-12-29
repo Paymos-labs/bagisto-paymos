@@ -4,1006 +4,676 @@ declare(strict_types=1);
 
 namespace Paymos\Bagisto\Tests;
 
-use Paymos\Bagisto\Client\Constants;
-use Paymos\Bagisto\Client\PaymosClient;
-use Paymos\Bagisto\Client\Redactor;
-use Paymos\Bagisto\Webhook\FileStateStore;
-use Paymos\Bagisto\Webhook\ProblemDetails;
-use Paymos\Bagisto\Webhook\WebhookProcessor;
-use Paymos\Bagisto\Webhook\WebhookVerifier;
+use Illuminate\Http\Request;
+use Paymos\Bagisto\Http\Controllers\PaymosController;
+use Paymos\Bagisto\Internal\CallbackProcessor;
+use Paymos\Bagisto\Internal\Config;
+use Paymos\Bagisto\Internal\ConnectHandler;
+use Paymos\Bagisto\Internal\CredentialStore;
+use Paymos\Bagisto\Internal\InMemoryDbDriver;
+use Paymos\Bagisto\Internal\PdoEventStore;
+use Paymos\Bagisto\Internal\SnapshotStore;
+use Paymos\Bagisto\Tests\Stubs\BagistoTestRegistry;
+use Paymos\Http\HttpResponse;
+use Paymos\Http\MockTransport;
 use PHPUnit\Framework\TestCase;
+use Webkul\Sales\Repositories\InvoiceRepository;
+use Webkul\Sales\Repositories\OrderRepository;
 
-/**
- * Security, HTTP Status Matrix, Reverse-Verification, Cross-Env Isolation,
- * Zero-Oracle, FileStateStore flock(), and O(N) Redactor tests.
- */
 final class SecurityAndWebhookTest extends TestCase
 {
-    private const NOW = 1700000000;
-    private const SECRET = 'whsec_primary_bagisto_secret_001';
-    private const PREV_SECRET = 'whsec_rotated_previous_secret_002';
+    private const SANDBOX_API_KEY = 'pk_test_bagisto_key_001';
+    private const SANDBOX_API_SECRET = 'sk_test_bagisto_secret_001';
+    private const SANDBOX_PROJECT_ID = 'prj_sandbox_bagisto_001';
+    private const SANDBOX_WEBHOOK_SECRET = 'whsec_sandbox_bagisto_secret_001';
 
-    private string $tempDir = '';
+    private const LIVE_API_KEY = 'pk_live_bagisto_key_001';
+    private const LIVE_API_SECRET = 'sk_live_bagisto_secret_001';
+    private const LIVE_PROJECT_ID = 'prj_live_bagisto_001';
+    private const LIVE_WEBHOOK_SECRET = 'whsec_live_bagisto_secret_001';
+
+    private const NOW = 1767000000;
 
     protected function setUp(): void
     {
-        $this->tempDir = rtrim(sys_get_temp_dir(), '/\\') . '/paymos-bagisto-sec-' . bin2hex(random_bytes(6));
-        mkdir($this->tempDir, 0700, true);
+        BagistoTestRegistry::reset();
     }
 
-    protected function tearDown(): void
+    public function testZeroCustomProtocolFilesAndStrictSdkComposerContract(): void
     {
-        $this->removeDir($this->tempDir);
-    }
+        $root = dirname(__DIR__);
 
-    public function testHttpStatusMatrix405_415_413_400_401ZeroOracle(): void
-    {
-        $store = new FileStateStore($this->tempDir . '/state.json');
-        $client = new PaymosClient('pk_live_key1', 'sk_live_secret1', 'prj_live_1', Constants::API_BASE_URL, 15, null, static fn(): int => self::NOW);
-
-        $processor = new WebhookProcessor(
-            $client,
-            $store,
-            false,
-            'prj_live_1',
-            self::SECRET,
-            self::PREV_SECRET,
-            300,
-            static fn(): int => self::NOW
-        );
-
-        $validBody = json_encode([
-            'event_id'    => 'evt_matrix_1',
-            'event_type'  => 'invoice.confirming',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_matrix_1',
-                'is_test'    => false,
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $validSig = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $validBody);
-
-        // 405 Method Not Allowed (with Allow: POST)
-        $r405 = $processor->process('GET', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $validSig], $validBody);
-        self::assertSame(405, $r405['status']);
-        self::assertSame('POST', $r405['headers']['Allow'] ?? null);
-        self::assertSame(Constants::PROBLEM_CONTENT_TYPE, $r405['headers']['Content-Type']);
-
-        // 415 Unsupported Media Type (non-JSON & compressed Content-Encoding)
-        $r415Text = $processor->process('POST', ['Content-Type' => 'text/plain', 'X-Webhook-Signature' => $validSig], $validBody);
-        self::assertSame(415, $r415Text['status']);
-        $r415Gzip = $processor->process('POST', ['Content-Type' => 'application/json', 'Content-Encoding' => 'gzip', 'X-Webhook-Signature' => $validSig], $validBody);
-        self::assertSame(415, $r415Gzip['status']);
-
-        // application/json; charset=utf-8 MUST BE ALLOWED
-        $r200Charset = $processor->process('POST', ['Content-Type' => 'application/json; charset=utf-8', 'X-Webhook-Signature' => $validSig], $validBody);
-        self::assertSame(200, $r200Charset['status']);
-
-        // 413 Payload Too Large (> 1 MiB)
-        $oversized = str_repeat('a', Constants::MAX_WEBHOOK_BODY_BYTES + 1);
-        $r413 = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $validSig], $oversized);
-        self::assertSame(413, $r413['status']);
-
-        // 400 Invalid UTF-8
-        $r400Utf8 = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $validSig], "\xFF\xFE");
-        self::assertSame(400, $r400Utf8['status']);
-
-        // 400 Missing or non-bool data.is_test
-        foreach ([null, 'false', 'true', 0, 1] as $idx => $badIsTest) {
-            $data = ['invoice_id' => 'inv_bad_bool_' . $idx];
-            if ($badIsTest !== null) {
-                $data['is_test'] = $badIsTest;
-            }
-            $body = json_encode([
-                'event_id'    => 'evt_bad_bool_' . $idx,
-                'event_type'  => 'invoice.confirming',
-                'version'     => 1,
-                'occurred_at' => self::NOW,
-                'data'        => $data,
-            ], JSON_THROW_ON_ERROR);
-            $sig = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $body);
-            $resp = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sig], $body);
-            self::assertSame(400, $resp['status'], 'Expected 400 for non-bool/missing is_test case #' . $idx);
+        $forbiddenPaths = [
+            'src/Client',
+            'src/Webhook',
+            'tests/fixtures/contract.json',
+            'tests/ConformanceVectorsTest.php',
+            'src/Client/Constants.php',
+            'src/Client/Signer.php',
+            'src/Client/PaymosClient.php',
+            'src/Webhook/WebhookVerifier.php',
+            'src/Webhook/WebhookProcessor.php',
+            'src/Webhook/FileStateStore.php',
+            'src/Webhook/ProblemDetails.php',
+        ];
+        foreach ($forbiddenPaths as $rel) {
+            self::assertFalse(file_exists($root . '/' . $rel), 'Forbidden v1 legacy path still exists: ' . $rel);
         }
 
-        // 400 Duplicate JSON keys & excessive JSON depth (> 32)
-        $dupJson = '{"event_id":"evt_dup_k","event_id":"evt_dup_k2","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_1","is_test":false}}';
-        $r400Dup = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $dupJson)], $dupJson);
-        self::assertSame(400, $r400Dup['status']);
+        $composer = json_decode((string) file_get_contents($root . '/composer.json'), true);
+        self::assertTrue(is_array($composer));
+        self::assertArrayNotHasKey('version', $composer);
+        self::assertSame('https://paymos.io', $composer['homepage'] ?? null);
+        self::assertSame('^1.14', $composer['require']['paymos/php-sdk'] ?? null);
+        self::assertSame('>=8.1', $composer['require']['php'] ?? null);
+        self::assertSame('*', $composer['require']['ext-openssl'] ?? null);
+        self::assertSame('*', $composer['require']['ext-pdo'] ?? null);
+        self::assertSame('*', $composer['require']['ext-hash'] ?? null);
+        self::assertArrayHasKey('bagisto/bagisto', $composer['suggest'] ?? []);
+        self::assertArrayHasKey('laravel/framework', $composer['suggest'] ?? []);
 
-        $deepJson = str_repeat('{"a":', 35) . '1' . str_repeat('}', 35);
-        $r400Deep = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $deepJson)], $deepJson);
-        self::assertSame(400, $r400Deep['status']);
-
-        // 401 Zero-Oracle: missing header, alias header, duplicate header, wrong sig, replay skew, AND unconfigured secret
-        // MUST emit byte-identical 401 RFC 9457 responses.
-        $unconfiguredProcessor = new WebhookProcessor($client, $store, false, 'prj_live_1', null, null, 300, static fn(): int => self::NOW);
-
-        $r401Missing = $processor->process('POST', ['Content-Type' => 'application/json'], $validBody);
-        $r401Alias = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $validSig, 'X-Paymos-Signature' => $validSig], $validBody);
-        $r401DupHdr = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => [$validSig, $validSig]], $validBody);
-        $r401BadSig = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => 't=' . self::NOW . ',v1=' . str_repeat('0', 64)], $validBody);
-        $r401Skew = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW - 600, $validBody)], $validBody);
-        $r401Unconf = $unconfiguredProcessor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $validSig], $validBody);
-
-        foreach ([$r401Missing, $r401Alias, $r401DupHdr, $r401BadSig, $r401Skew, $r401Unconf] as $resp) {
-            self::assertSame(401, $resp['status']);
-            self::assertSame($r401Missing['body'], $resp['body']);
-            self::assertSame($r401Missing['headers'], $resp['headers']);
-        }
+        self::assertMatchesRegularExpression('/^\d+\.\d+\.\d+$/', Config::PLUGIN_VERSION);
     }
 
-    public function testZeroToleranceAndDualSecretRotation(): void
+    public function testConfigRedactsSecretsAndDebugInfoMasksCredentials(): void
     {
-        $body = '{"event_id":"evt_rot","event_type":"invoice.paid","version":1,"occurred_at":1700000000,"data":{"invoice_id":"inv_rot","is_test":false}}';
-        $sigPrev = WebhookVerifier::buildSignatureHeader(self::PREV_SECRET, self::NOW, $body);
+        $config = Config::fromSettings(['mode' => 'sandbox'], $this->sampleCredentials());
 
-        // Explicit 0s tolerance works when t === now and rejects t === now - 1
-        self::assertTrue(WebhookVerifier::verify($body, $sigPrev, self::SECRET, self::PREV_SECRET, 0, self::NOW));
-        self::assertFalse(WebhookVerifier::verify($body, $sigPrev, self::SECRET, self::PREV_SECRET, 0, self::NOW + 1));
+        $raw = 'Auth HMAC-SHA256 sig12345 failed for '
+            . self::SANDBOX_API_SECRET . ' and ' . self::LIVE_WEBHOOK_SECRET
+            . ' key ' . self::LIVE_API_KEY;
+        $sanitized = $config->sanitizeMessage($raw);
+
+        self::assertStringNotContainsString(self::SANDBOX_API_SECRET, $sanitized);
+        self::assertStringNotContainsString(self::LIVE_WEBHOOK_SECRET, $sanitized);
+        self::assertStringNotContainsString(self::LIVE_API_KEY, $sanitized);
+        self::assertStringNotContainsString('sig12345', $sanitized);
+        self::assertStringContainsString('[REDACTED]', $sanitized);
+
+        $debug = $config->__debugInfo();
+        self::assertSame('[REDACTED]', $debug['environments']['sandbox']['api_secret']);
+        self::assertSame('[REDACTED]', $debug['environments']['sandbox']['webhook_secret']);
+        self::assertSame('[REDACTED]', $debug['environments']['live']['api_secret']);
+        self::assertSame('[REDACTED]', $debug['environments']['live']['webhook_secret']);
     }
 
-    public function testCrossEnvironmentIsolationAndReverseVerificationMismatchesQuarantineWith200AndDedup(): void
+    public function testCredentialStoreAesGcmAndLaravelPreviousKeysRotationReSealsEnvelope(): void
     {
-        $store = new FileStateStore($this->tempDir . '/state.json');
-        $store->saveOrderAttempt('BAG-LIVE-1', [
-            'order_id'          => 101,
-            'external_order_id' => 'BAG-LIVE-1',
-            'invoice_id'        => 'inv_live_101',
-            'is_test'           => false,
-            'project_id'        => 'prj_live_1',
-            'amount'            => '50.00',
-            'currency'          => 'USD',
-            'status'            => 'awaiting_payment',
-            'manual_review'     => false,
-            'notes'             => [],
+        $db = new InMemoryDbDriver();
+        $oldKey = 'base64:' . base64_encode(str_repeat('A', 32));
+        $newKey = 'base64:' . base64_encode(str_repeat('B', 32));
+
+        BagistoTestRegistry::$laravelConfig['app.key'] = $oldKey;
+        BagistoTestRegistry::$laravelConfig['app.previous_keys'] = [];
+
+        $store = new CredentialStore($db, null, static fn (): int => self::NOW);
+        $store->saveCredentials($this->sampleCredentials());
+
+        $rawEnvelope = $store->getSetting('credentials_v1');
+        self::assertNotNull($rawEnvelope);
+        self::assertStringNotContainsString(self::SANDBOX_API_SECRET, (string) $rawEnvelope);
+        self::assertStringNotContainsString(self::LIVE_WEBHOOK_SECRET, (string) $rawEnvelope);
+
+        // Rotate app.key with oldKey present in app.previous_keys
+        BagistoTestRegistry::$laravelConfig['app.key'] = $newKey;
+        BagistoTestRegistry::$laravelConfig['app.previous_keys'] = [$oldKey];
+
+        $loaded = $store->loadCredentials();
+        self::assertSame(self::SANDBOX_PROJECT_ID, $loaded['sandbox']['project_id']);
+        self::assertSame(self::LIVE_PROJECT_ID, $loaded['live']['project_id']);
+
+        // Envelope was transparently re-sealed under newKey: removing oldKey must still decrypt!
+        $reSealedEnvelope = $store->getSetting('credentials_v1');
+        self::assertNotSame($rawEnvelope, $reSealedEnvelope);
+        BagistoTestRegistry::$laravelConfig['app.previous_keys'] = [];
+
+        $reloaded = $store->loadCredentials();
+        self::assertSame(self::LIVE_API_SECRET, $reloaded['live']['api_secret']);
+
+        // Fail-closed when app.key is missing
+        BagistoTestRegistry::$laravelConfig['app.key'] = '';
+        $this->expectException(\RuntimeException::class);
+        $store->loadCredentials();
+    }
+
+    public function testConnectHandlerStartPollAndStrictBindingValidation(): void
+    {
+        $db = new InMemoryDbDriver();
+        $store = new CredentialStore($db, null, static fn (): int => self::NOW);
+        $creds = $this->sampleCredentials();
+
+        $transport = new MockTransport([
+            new HttpResponse(200, (string) json_encode([
+                'device_code' => 'dev_code_bagisto_1',
+                'user_code' => 'ABCD-1234',
+                'verification_uri_complete' => 'https://app.paymos.io/connect/cms?user_code=ABCD-1234',
+                'expires_in' => 600,
+                'interval' => 5,
+            ]), ['content-type' => 'application/json']),
+            new HttpResponse(400, (string) json_encode(['error' => 'authorization_pending']), ['content-type' => 'application/json']),
+            new HttpResponse(200, (string) json_encode([
+                'paymos_config' => [
+                    'plugin' => 'bagisto',
+                    'source_url' => 'https://shop.example',
+                    'environments' => $creds,
+                ],
+            ]), ['content-type' => 'application/json']),
         ]);
 
-        $getCalls = 0;
-        $transitions = [];
-        $reverseResponse = [
-            'invoice_id' => 'inv_live_101',
-            'project_id' => 'prj_live_1',
-            'status'     => 'paid',
-            'is_test'    => false,
-            'order'      => [
-                'external_id' => 'BAG-LIVE-1',
-                'amount'      => '49.00', // Mismatched amount!
-                'currency'    => 'USD',
-            ],
-        ];
+        $handler = new ConnectHandler($store, $transport, static function (): void {
+        });
 
-        $client = new PaymosClient(
-            'pk_live_key1',
-            'sk_live_secret1',
-            'prj_live_1',
-            Constants::API_BASE_URL,
-            15,
-            static function (string $method, string $url) use (&$getCalls, &$reverseResponse): array {
-                $getCalls++;
-
-                return [
-                    'status' => 200,
-                    'body'   => json_encode($reverseResponse, JSON_THROW_ON_ERROR),
-                ];
-            },
-            static fn(): int => self::NOW
-        );
-
-        $processor = new WebhookProcessor(
-            $client,
-            $store,
-            false,
-            'prj_live_1',
-            self::SECRET,
-            null,
-            300,
-            static fn(): int => self::NOW,
-            static function (array $t) use (&$transitions): void {
-                $transitions[] = $t;
-            }
-        );
-
-        // Case 1: Signed sandbox webhook (is_test=true) hitting live gateway -> 200 + manual_review + dedup + NOT settled
-        $sandboxBody = json_encode([
-            'event_id'    => 'evt_cross_env_1',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_live_101',
-                'project_id' => 'prj_live_1',
-                'is_test'    => true,
-                'order'      => [
-                    'external_id' => 'BAG-LIVE-1',
-                    'amount'      => '50.00',
-                    'currency'    => 'USD',
-                ],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $sandboxSig = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $sandboxBody);
-        $rCross = $processor->process('POST', ['Content-Type' => 'application/json; charset=utf-8', 'X-Webhook-Signature' => $sandboxSig], $sandboxBody);
-
-        self::assertSame(200, $rCross['status']);
-        self::assertTrue($rCross['manual_review']);
-        self::assertSame('manual_review', $rCross['outcome']);
-        self::assertSame(0, $getCalls);
-        $saved = $store->findOrderAttempt('BAG-LIVE-1');
-        self::assertNotNull($saved);
-        self::assertTrue($saved['manual_review']);
-        self::assertSame('awaiting_payment', $saved['status']);
-        self::assertSame('manual_review', $transitions[0]['action']);
-
-        // Replay of the quarantined event_id is deduped immediately (no-op)
-        $rCrossReplay = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sandboxSig], $sandboxBody);
-        self::assertSame(200, $rCrossReplay['status']);
-        self::assertSame('duplicate_ignored', $rCrossReplay['outcome']);
-
-        // Case 2: Live webhook passes env check, triggers reverse-verification GET, but amount differs (49.00 vs 50.00)
-        $liveBody = json_encode([
-            'event_id'    => 'evt_rev_mismatch_1',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_live_101',
-                'project_id' => 'prj_live_1',
-                'is_test'    => false,
-                'order'      => [
-                    'external_id' => 'BAG-LIVE-1',
-                    'amount'      => '50.00',
-                    'currency'    => 'USD',
-                ],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $liveSig = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $liveBody);
-        $rRevMismatch = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $liveSig], $liveBody);
-
-        self::assertSame(200, $rRevMismatch['status']);
-        self::assertTrue($rRevMismatch['manual_review']);
-        self::assertSame(1, $getCalls);
-        $savedAfter = $store->findOrderAttempt('BAG-LIVE-1');
-        self::assertNotNull($savedAfter);
-        self::assertSame('awaiting_payment', $savedAfter['status']);
-
-        // Case 3: Reverse-verification status mismatch (GET says awaiting_payment while webhook says paid)
-        $reverseResponse['status'] = 'awaiting_payment';
-        $reverseResponse['order']['amount'] = '50.00';
-        $liveBody2 = str_replace('evt_rev_mismatch_1', 'evt_rev_mismatch_2', $liveBody);
-        $rStatusMismatch = $processor->process(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $liveBody2)],
-            $liveBody2
-        );
-        self::assertSame(200, $rStatusMismatch['status']);
-        self::assertTrue($rStatusMismatch['manual_review']);
-        self::assertSame(2, $getCalls);
-
-        // Case 4: Reverse-verification project_id mismatch
-        $reverseResponse['status'] = 'paid';
-        $reverseResponse['project_id'] = 'prj_other_999';
-        $liveBody3 = str_replace('evt_rev_mismatch_1', 'evt_rev_mismatch_3', $liveBody);
-        $rProjMismatch = $processor->process(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $liveBody3)],
-            $liveBody3
-        );
-        self::assertSame(200, $rProjMismatch['status']);
-        self::assertTrue($rProjMismatch['manual_review']);
-        self::assertSame(3, $getCalls);
-    }
-
-    public function testConcurrentClaim409AndTransientFailure500ReleasesClaim(): void
-    {
-        $store = new FileStateStore($this->tempDir . '/state.json');
-
-        // Pre-claim event_id as in_progress -> concurrent delivery gets 409 Conflict
-        self::assertSame('claimed', $store->tryClaimEvent('evt_concurrent_1', self::NOW));
-        $client = new PaymosClient('pk_test_1', 'sk_test_1', 'prj_test_1', Constants::API_BASE_URL, 15, static fn(): array => ['status' => 503, 'body' => '{"detail":"upstream down"}'], static fn(): int => self::NOW, false, 0);
-
-        $processor = new WebhookProcessor($client, $store, true, 'prj_test_1', self::SECRET, null, 300, static fn(): int => self::NOW);
-
-        $body409 = json_encode([
-            'event_id'    => 'evt_concurrent_1',
-            'event_type'  => 'invoice.confirming',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => ['invoice_id' => 'inv_c1', 'is_test' => true],
-        ], JSON_THROW_ON_ERROR);
-        $r409 = $processor->process(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $body409)],
-            $body409
-        );
-        self::assertSame(409, $r409['status']);
-
-        // Transient 503 during reverse-verification -> 500 + claim released so retry succeeds
-        $call = 0;
-        $flakyClient = new PaymosClient(
-            'pk_test_1',
-            'sk_test_1',
-            'prj_test_1',
-            Constants::API_BASE_URL,
-            15,
-            static function () use (&$call): array {
-                $call++;
-                if ($call === 1) {
-                    return ['status' => 503, 'body' => '{"detail":"temporary unavailable"}'];
-                }
-
-                return [
-                    'status' => 200,
-                    'body'   => json_encode([
-                        'invoice_id' => 'inv_retry_1',
-                        'project_id' => 'prj_test_1',
-                        'status'     => 'paid',
-                        'is_test'    => true,
-                        'order'      => ['external_id' => 'BAG-R1', 'amount' => '10.00', 'currency' => 'USD'],
-                    ], JSON_THROW_ON_ERROR),
-                ];
-            },
-            static fn(): int => self::NOW,
-            false,
-            0
-        );
-
-        $flakyProcessor = new WebhookProcessor($flakyClient, $store, true, 'prj_test_1', self::SECRET, null, 300, static fn(): int => self::NOW);
-        $bodyRetry = json_encode([
-            'event_id'    => 'evt_retry_1',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_retry_1',
-                'project_id' => 'prj_test_1',
-                'is_test'    => true,
-                'order'      => ['external_id' => 'BAG-R1', 'amount' => '10.00', 'currency' => 'USD'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $sigRetry = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $bodyRetry);
-
-        $firstAttempt = $flakyProcessor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sigRetry], $bodyRetry);
-        self::assertSame(500, $firstAttempt['status']);
-
-        $secondAttempt = $flakyProcessor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sigRetry], $bodyRetry);
-        self::assertSame(200, $secondAttempt['status']);
-        self::assertSame('processed_paid', $secondAttempt['outcome']);
-    }
-
-    public function testLinearRedactorAndProblemDetailsLeakPrevention(): void
-    {
-        $raw = 'Authorization: HMAC-SHA256 pk_live_abc123:c2lnbmF0dXJl '
-            . 'secret=sk_live_verysecret999 payout=rk_test_abc rs_live_xyz '
-            . 'hook=whsec_supersecret widget=wgt_pub123 v1=' . str_repeat('a', 64);
-        $redacted = Redactor::redactSecrets($raw);
-
-        self::assertStringNotContainsString('pk_live_abc123', $redacted);
-        self::assertStringNotContainsString('sk_live_verysecret999', $redacted);
-        self::assertStringNotContainsString('rk_test_abc', $redacted);
-        self::assertStringNotContainsString('rs_live_xyz', $redacted);
-        self::assertStringNotContainsString('whsec_supersecret', $redacted);
-        self::assertStringNotContainsString('wgt_pub123', $redacted);
-        self::assertStringNotContainsString(str_repeat('a', 64), $redacted);
-        self::assertStringContainsString('[REDACTED]', $redacted);
-
-        // Normal English prose preserved
-        self::assertSame('Basic authentication failed', Redactor::redactSecrets('Basic authentication failed'));
-
-        // Escaped secret redaction (\uXXXX & %XX)
-        $escaped = 'leaked=\u0073\u006b_live_hidden999';
-        self::assertStringNotContainsString('hidden999', Redactor::redactSecrets($escaped));
-
-        // Adversarial linear-time input completes quickly (O(N))
-        $adversarial = str_repeat('Basic+foo!+', 2000) . '="';
-        $start = microtime(true);
-        $out = Redactor::redactSecrets($adversarial);
-        $elapsedMs = (microtime(true) - $start) * 1000.0;
-        self::assertLessThan(2000.0, $elapsedMs);
-        self::assertNotEmpty($out);
-
-        // Upstream ProblemDetails scrubs secrets
-        $upstreamBody = json_encode([
-            'title'  => 'Unauthorized',
-            'status' => 401,
-            'detail' => 'Rejected sk_live_topsecret123 and whsec_abc987',
-            'code'   => 'authentication',
-        ], JSON_THROW_ON_ERROR);
-        $pd = ProblemDetails::fromUpstream(401, $upstreamBody, ['sk_live_topsecret123']);
-        self::assertStringNotContainsString('sk_live_topsecret123', $pd->toJson());
-        self::assertStringNotContainsString('whsec_abc987', $pd->toJson());
-    }
-
-    public function testAllFiveTerminalInvoiceEventsRequireReverseVerificationAndSavedOrderEnvIsEnforced(): void
-    {
-        $terminalEvents = [
-            'invoice.paid'      => 'paid',
-            'invoice.paid_over' => 'paid_over',
-            'invoice.underpaid' => 'underpaid',
-            'invoice.expired'   => 'expired',
-            'invoice.cancelled' => 'cancelled',
-        ];
-
-        foreach ($terminalEvents as $eventType => $status) {
-            $storePath = $this->tempDir . '/state_' . $status . '.json';
-            $store = new FileStateStore($storePath);
-            $orderId = 'BAG-TERM-' . $status;
-            $invoiceId = 'inv_term_' . $status;
-
-            $store->saveOrderAttempt($orderId, [
-                'order_id'          => 500,
-                'external_order_id' => $orderId,
-                'invoice_id'        => $invoiceId,
-                'is_test'           => true,
-                'project_id'        => 'prj_test_1',
-                'amount'            => '25.00',
-                'currency'          => 'USD',
-                'status'            => 'awaiting_payment',
-                'manual_review'     => false,
-                'notes'             => [],
-            ]);
-
-            $getPaths = [];
-            $client = new PaymosClient(
-                'pk_test_1',
-                'sk_test_1',
-                'prj_test_1',
-                Constants::API_BASE_URL,
-                15,
-                static function (string $method, string $url) use (&$getPaths, $invoiceId, $status, $orderId): array {
-                    $getPaths[] = $method . ' ' . $url;
-
-                    return [
-                        'status' => 200,
-                        'body'   => json_encode([
-                            'invoice_id' => $invoiceId,
-                            'project_id' => 'prj_test_1',
-                            'status'     => $status,
-                            'is_test'    => true,
-                            'order'      => ['external_id' => $orderId, 'amount' => '25.00', 'currency' => 'USD'],
-                        ], JSON_THROW_ON_ERROR),
-                    ];
-                },
-                static fn(): int => self::NOW
-            );
-
-            $processor = new WebhookProcessor($client, $store, true, 'prj_test_1', self::SECRET, null, 300, static fn(): int => self::NOW);
-            $body = json_encode([
-                'event_id'    => 'evt_term_' . $status,
-                'event_type'  => $eventType,
-                'version'     => 1,
-                'occurred_at' => self::NOW,
-                'data'        => [
-                    'invoice_id' => $invoiceId,
-                    'project_id' => 'prj_test_1',
-                    'status'     => $status,
-                    'is_test'    => true,
-                    'order'      => ['external_id' => $orderId, 'amount' => '25.00', 'currency' => 'USD'],
-                ],
-            ], JSON_THROW_ON_ERROR);
-            $sig = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $body);
-            $resp = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sig], $body);
-
-            self::assertSame(200, $resp['status']);
-            self::assertFalse($resp['manual_review']);
-            self::assertSame('processed_' . $status, $resp['outcome']);
-            self::assertCount(1, $getPaths, "Expected GET reverse-verification for {$eventType}");
-            self::assertStringContainsString('/v1/invoices/' . $invoiceId, $getPaths[0]);
-
-            // Reload from disk via a fresh FileStateStore instance to prove flock persistence
-            $reloadedStore = new FileStateStore($storePath);
-            $persisted = $reloadedStore->findOrderAttemptByInvoiceId($invoiceId);
-            self::assertNotNull($persisted);
-            self::assertSame($status, $persisted['status']);
-            self::assertSame('processed', $reloadedStore->tryClaimEvent('evt_term_' . $status, self::NOW));
-        }
-
-        // Order created in sandbox (order.is_test = true), gateway switched to live, live webhook arrives -> manual_review + 200
-        $crossStore = new FileStateStore($this->tempDir . '/state_order_env.json');
-        $crossStore->saveOrderAttempt('BAG-SANDBOX-ORDER', [
-            'order_id'          => 601,
-            'external_order_id' => 'BAG-SANDBOX-ORDER',
-            'invoice_id'        => 'inv_sbx_601',
-            'is_test'           => true,
-            'project_id'        => 'prj_live_1',
-            'amount'            => '15.00',
-            'currency'          => 'USD',
-            'status'            => 'awaiting_payment',
-            'manual_review'     => false,
-            'notes'             => [],
-        ]);
-        $liveClient = new PaymosClient('pk_live_1', 'sk_live_1', 'prj_live_1', Constants::API_BASE_URL, 15, null, static fn(): int => self::NOW);
-        $liveProcessor = new WebhookProcessor($liveClient, $crossStore, false, 'prj_live_1', self::SECRET, null, 300, static fn(): int => self::NOW);
-        $mismatchBody = json_encode([
-            'event_id'    => 'evt_saved_order_env_mismatch',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_sbx_601',
-                'project_id' => 'prj_live_1',
-                'is_test'    => false,
-                'order'      => ['external_id' => 'BAG-SANDBOX-ORDER', 'amount' => '15.00', 'currency' => 'USD'],
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $mismatchResp = $liveProcessor->process(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $mismatchBody)],
-            $mismatchBody
-        );
-        self::assertSame(200, $mismatchResp['status']);
-        self::assertTrue($mismatchResp['manual_review']);
-        $savedCross = $crossStore->findOrderAttempt('BAG-SANDBOX-ORDER');
-        self::assertNotNull($savedCross);
-        self::assertSame('awaiting_payment', $savedCross['status']);
-        self::assertTrue($savedCross['manual_review']);
-    }
-
-    public function testReverseVerifyNonTransient4xxQuarantinesAndCommitsDedupAndFileStateStoreRejectsSymlinks(): void
-    {
-        foreach ([400, 403, 404, 410] as $httpCode) {
-            $store = new FileStateStore($this->tempDir . '/state_4xx_' . $httpCode . '.json');
-            $orderKey = 'BAG-4XX-' . $httpCode;
-            $invoiceId = 'inv_4xx_' . $httpCode;
-            $eventId = 'evt_4xx_' . $httpCode;
-
-            $store->saveOrderAttempt($orderKey, [
-                'order_id'          => 700 + $httpCode,
-                'external_order_id' => $orderKey,
-                'invoice_id'        => $invoiceId,
-                'is_test'           => false,
-                'project_id'        => 'prj_live_1',
-                'amount'            => '30.00',
-                'currency'          => 'USD',
-                'status'            => 'awaiting_payment',
-                'manual_review'     => false,
-                'notes'             => [],
-            ]);
-
-            $client = new PaymosClient(
-                'pk_live_1',
-                'sk_live_1',
-                'prj_live_1',
-                Constants::API_BASE_URL,
-                15,
-                static fn(): array => [
-                    'status' => $httpCode,
-                    'body'   => json_encode(['detail' => 'Rejected with ' . $httpCode], JSON_THROW_ON_ERROR),
-                ],
-                static fn(): int => self::NOW,
-                false,
-                0
-            );
-
-            $transitions = [];
-            $processor = new WebhookProcessor(
-                $client,
-                $store,
-                false,
-                'prj_live_1',
-                self::SECRET,
-                null,
-                300,
-                static fn(): int => self::NOW,
-                static function (array $t) use (&$transitions): void {
-                    $transitions[] = $t;
-                }
-            );
-
-            $body = json_encode([
-                'event_id'    => $eventId,
-                'event_type'  => 'invoice.paid',
-                'version'     => 1,
-                'occurred_at' => self::NOW,
-                'data'        => [
-                    'invoice_id' => $invoiceId,
-                    'project_id' => 'prj_live_1',
-                    'is_test'    => false,
-                    'order'      => ['external_id' => $orderKey, 'amount' => '30.00', 'currency' => 'USD'],
-                ],
-            ], JSON_THROW_ON_ERROR);
-            $sig = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $body);
-
-            $resp = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sig], $body);
-            self::assertSame(200, $resp['status'], "Reverse-verify HTTP {$httpCode} must return 200 to stop retries.");
-            self::assertTrue($resp['manual_review']);
-            self::assertSame('manual_review', $resp['outcome']);
-            self::assertSame('processed', $store->tryClaimEvent($eventId, self::NOW));
-            $saved = $store->findOrderAttempt($orderKey);
-            self::assertNotNull($saved);
-            self::assertTrue($saved['manual_review']);
-            self::assertSame('awaiting_payment', $saved['status']);
-            self::assertSame('manual_review', $transitions[0]['action']);
-        }
-
-        // FileStateStore rejects NUL byte path
-        $nulThrew = false;
+        // Reject HTTP source URL
+        $rejectedHttp = false;
         try {
-            new FileStateStore($this->tempDir . "/bad\x00.json");
-        } catch (\InvalidArgumentException) {
-            $nulThrew = true;
+            $handler->start('http://shop.example');
+        } catch (\InvalidArgumentException $e) {
+            $rejectedHttp = true;
         }
-        self::assertTrue($nulThrew);
+        self::assertTrue($rejectedHttp);
 
-        // FileStateStore rejects symbolic link targets (when OS permits creating symlinks)
-        $realTarget = $this->tempDir . '/real_target.json';
-        file_put_contents($realTarget, '{"events":{},"orders":{}}');
-        $linkPath = $this->tempDir . '/state_symlink.json';
-        if (@symlink($realTarget, $linkPath) && is_link($linkPath)) {
-            $symlinkStore = new FileStateStore($linkPath);
-            $symlinkRejected = false;
-            try {
-                $symlinkStore->tryClaimEvent('evt_sym_1', self::NOW);
-            } catch (\RuntimeException $e) {
-                $symlinkRejected = str_contains($e->getMessage(), 'symbolic link');
-            }
-            @unlink($linkPath);
-            self::assertTrue($symlinkRejected, 'FileStateStore must refuse to operate on a symbolic link.');
-        }
+        $started = $handler->start('https://shop.example/', 'https://shop.example/admin/paymos/connect');
+        self::assertSame('ABCD-1234', $started['user_code']);
+        self::assertStringContainsString('cms=bagisto', $started['verification_url']);
+
+        $pending = $handler->poll('https://shop.example');
+        self::assertSame('authorization_pending', $pending['status']);
+
+        $connected = $handler->poll('https://shop.example');
+        self::assertSame('connected', $connected['status']);
+
+        $saved = $store->loadCredentials();
+        self::assertSame(self::SANDBOX_API_KEY, $saved['sandbox']['api_key']);
+        self::assertSame(self::LIVE_API_KEY, $saved['live']['api_key']);
+        self::assertSame([], $store->loadState());
     }
 
-    public function testHostileVerifierV1CasesAThroughEFailClosed(): void
+    public function testConnectHandlerRejectsMismatchedPluginOrSourceUrl(): void
     {
-        // Case A: GET /v1/invoices/{id} omits `order` (even when savedOrder is null and webhook omits data.order)
-        $this->assertAuthoritativeQuarantined(
-            'case_a_missing_order',
-            null,
-            'prj_live_1',
-            [
-                'invoice_id' => 'inv_v1_case_a',
-                'project_id' => 'prj_live_1',
-                'status'     => 'paid',
-                'is_test'    => false,
-            ],
-            false,
-            'inv_v1_case_a'
-        );
+        $db = new InMemoryDbDriver();
+        $store = new CredentialStore($db, null, static fn (): int => self::NOW);
 
-        // Case B1: Stored sandbox/expired ORD-B1 (inv_orig_b1, 100.00) vs live webhook WITHOUT data.order
-        // for inv_rogue_b1 whose GET resolves external_id=ORD-B1 & amount=1.00 -> fallback lookup catches it!
-        $storeB = new FileStateStore($this->tempDir . '/state_v1_case_b.json');
-        $storeB->saveOrderAttempt('ORD-B1', [
-            'order_id'          => 801,
-            'external_order_id' => 'ORD-B1',
-            'invoice_id'        => 'inv_orig_b1',
-            'is_test'           => true,
-            'project_id'        => 'prj_live_1',
-            'amount'            => '100.00',
-            'currency'          => 'USD',
-            'status'            => 'expired',
-            'manual_review'     => false,
-            'notes'             => [],
+        $transport = new MockTransport([
+            new HttpResponse(200, (string) json_encode([
+                'device_code' => 'dev_code_mismatch',
+                'user_code' => 'WXYZ-9999',
+                'verification_uri_complete' => 'https://app.paymos.io/connect/cms?user_code=WXYZ-9999',
+                'expires_in' => 600,
+                'interval' => 5,
+            ]), ['content-type' => 'application/json']),
+            new HttpResponse(200, (string) json_encode([
+                'paymos_config' => [
+                    'plugin' => 'sylius',
+                    'source_url' => 'https://shop.example',
+                    'environments' => $this->sampleCredentials(),
+                ],
+            ]), ['content-type' => 'application/json']),
         ]);
-        $clientB = new PaymosClient(
-            'pk_live_1',
-            'sk_live_1',
-            'prj_live_1',
-            Constants::API_BASE_URL,
-            15,
-            static fn(): array => [
-                'status' => 200,
-                'body'   => json_encode([
-                    'invoice_id' => 'inv_rogue_b1',
-                    'project_id' => 'prj_live_1',
-                    'status'     => 'paid',
-                    'is_test'    => false,
-                    'order'      => [
-                        'external_id' => 'ORD-B1',
-                        'amount'      => '1.00',
-                        'currency'    => 'USD',
-                    ],
-                ], JSON_THROW_ON_ERROR),
-            ],
-            static fn(): int => self::NOW
-        );
-        $transitionsB = [];
-        $processorB = new WebhookProcessor(
-            $clientB,
-            $storeB,
-            false,
-            'prj_live_1',
-            self::SECRET,
-            null,
-            300,
-            static fn(): int => self::NOW,
-            static function (array $t) use (&$transitionsB): void {
-                $transitionsB[] = $t;
-            }
-        );
-        $bodyB = json_encode([
-            'event_id'    => 'evt_v1_case_b1',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => 'inv_rogue_b1',
-                'is_test'    => false,
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $respB = $processorB->process(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $bodyB)],
-            $bodyB
-        );
-        self::assertSame(200, $respB['status']);
-        self::assertTrue($respB['manual_review']);
-        self::assertSame('manual_review', $respB['outcome']);
-        self::assertSame('processed', $storeB->tryClaimEvent('evt_v1_case_b1', self::NOW));
-        self::assertCount(1, $transitionsB);
-        self::assertSame('manual_review', $transitionsB[0]['action']);
-        $savedB1 = $storeB->findOrderAttempt('ORD-B1');
-        self::assertNotNull($savedB1);
-        self::assertSame('expired', $savedB1['status']);
-        self::assertTrue($savedB1['manual_review']);
-        self::assertSame('inv_orig_b1', $savedB1['invoice_id']);
-        self::assertSame('100.00', $savedB1['amount']);
 
-        // Case B2: Stored terminal (expired) live order with matching env/project/amount/currency/invoice_id
-        // still MUST NOT be overwritten or settled when a terminal invoice.paid arrives
-        $storeB2 = new FileStateStore($this->tempDir . '/state_v1_case_b2.json');
-        $storeB2->saveOrderAttempt('ORD-B2', [
-            'order_id'          => 802,
-            'external_order_id' => 'ORD-B2',
-            'invoice_id'        => 'inv_b2_same',
-            'is_test'           => false,
-            'project_id'        => 'prj_live_1',
-            'amount'            => '50.00',
-            'currency'          => 'USD',
-            'status'            => 'expired',
-            'manual_review'     => false,
-            'notes'             => [],
+        $handler = new ConnectHandler($store, $transport, static function (): void {
+        });
+        $handler->start('https://shop.example');
+
+        $failed = false;
+        try {
+            $handler->poll('https://shop.example');
+        } catch (\RuntimeException $e) {
+            $failed = true;
+        }
+        self::assertTrue($failed);
+        self::assertSame([], $store->loadCredentials());
+        self::assertSame([], $store->loadState());
+    }
+
+    public function testWebhookInvoicePaidReverseVerifiedSettlesOnceAndDeduplicates(): void
+    {
+        [$controller, $db, $orderRepo, $invoiceRepo, $order] = $this->makeWiredController('sandbox', [
+            new HttpResponse(200, (string) json_encode($this->invoicePayload(
+                'inv_bagisto_paid_1',
+                'bagisto_' . '1001' . '_0',
+                '100.00',
+                'USD',
+                'paid',
+                true,
+                '0xtx_confirmed_001'
+            )), ['content-type' => 'application/json']),
         ]);
-        $clientB2 = new PaymosClient(
-            'pk_live_1',
-            'sk_live_1',
-            'prj_live_1',
-            Constants::API_BASE_URL,
-            15,
-            static fn(): array => [
-                'status' => 200,
-                'body'   => json_encode([
-                    'invoice_id' => 'inv_b2_same',
-                    'project_id' => 'prj_live_1',
-                    'status'     => 'paid',
-                    'is_test'    => false,
-                    'order'      => ['external_id' => 'ORD-B2', 'amount' => '50.00', 'currency' => 'USD'],
-                ], JSON_THROW_ON_ERROR),
-            ],
-            static fn(): int => self::NOW
-        );
-        $transitionsB2 = [];
-        $processorB2 = new WebhookProcessor(
-            $clientB2,
-            $storeB2,
-            false,
-            'prj_live_1',
-            self::SECRET,
-            null,
-            300,
-            static fn(): int => self::NOW,
-            static function (array $t) use (&$transitionsB2): void {
-                $transitionsB2[] = $t;
-            }
-        );
-        $bodyB2 = json_encode([
-            'event_id'    => 'evt_v1_case_b2',
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
+
+        $this->seedSnapshot($db, (string) $order->id, 'inv_bagisto_paid_1', '100.00', 'USD', 'sandbox');
+
+        $rawBody = (string) json_encode([
+            'event_id' => 'evt_paid_001',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
             'occurred_at' => self::NOW,
-            'data'        => ['invoice_id' => 'inv_b2_same', 'is_test' => false],
-        ], JSON_THROW_ON_ERROR);
-        $respB2 = $processorB2->process(
-            'POST',
-            ['Content-Type' => 'application/json', 'X-Webhook-Signature' => WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $bodyB2)],
-            $bodyB2
-        );
-        self::assertSame(200, $respB2['status']);
-        self::assertTrue($respB2['manual_review']);
-        self::assertSame('manual_review', $respB2['outcome']);
-        self::assertSame('processed', $storeB2->tryClaimEvent('evt_v1_case_b2', self::NOW));
-        self::assertSame('manual_review', $transitionsB2[0]['action']);
-        $savedB2 = $storeB2->findOrderAttempt('ORD-B2');
-        self::assertNotNull($savedB2);
-        self::assertSame('expired', $savedB2['status']);
-        self::assertTrue($savedB2['manual_review']);
+            'data' => $this->invoicePayload(
+                'inv_bagisto_paid_1',
+                'bagisto_' . $order->id . '_0',
+                '100.00',
+                'USD',
+                'paid',
+                true,
+                '0xtx_confirmed_001'
+            ),
+        ]);
+        $sig = $this->signWebhook($rawBody, self::SANDBOX_WEBHOOK_SECRET, self::NOW);
 
-        // Case C: savedOrder has project_id='prj_saved_1', processor expectedProjectId='',
-        // GET omits project_id -> MUST quarantine as manual_review (never bypass via empty authProjectId)
-        $this->assertAuthoritativeQuarantined(
-            'case_c_omitted_project_id',
-            [
-                'order_id'          => 803,
-                'external_order_id' => 'ORD-C1',
-                'invoice_id'        => 'inv_v1_case_c',
-                'is_test'           => false,
-                'project_id'        => 'prj_saved_1',
-                'amount'            => '40.00',
-                'currency'          => 'USD',
-                'status'            => 'awaiting_payment',
-                'manual_review'     => false,
-                'notes'             => [],
-            ],
-            '',
-            [
-                'invoice_id' => 'inv_v1_case_c',
-                'status'     => 'paid',
-                'is_test'    => false,
-                'order'      => ['external_id' => 'ORD-C1', 'amount' => '40.00', 'currency' => 'USD'],
-            ],
-            false,
-            'inv_v1_case_c'
-        );
+        $resp1 = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $sig], $rawBody));
+        self::assertSame(200, $resp1->getStatusCode());
+        $body1 = json_decode($resp1->getContent(), true);
+        self::assertTrue($body1['applied'] ?? false);
+        self::assertSame('0xtx_confirmed_001', $body1['transaction_id'] ?? null);
+        self::assertSame('processing', $orderRepo->find($order->id)->status);
+        self::assertCount(1, $invoiceRepo->createdInvoices);
 
-        // Case D1: missing, empty, zero, or negative authoritative order.amount
-        foreach ([
-            'missing_amt' => null,
-            'empty_amt'   => '',
-            'zero_amt'    => '0',
-            'zero_dp_amt' => '0.00',
-            'neg_amt'     => '-10.00',
-        ] as $label => $badAmount) {
-            $orderObj = ['external_id' => 'ORD-D1-' . $label, 'currency' => 'USD'];
-            if ($badAmount !== null) {
-                $orderObj['amount'] = $badAmount;
-            }
-            $this->assertAuthoritativeQuarantined(
-                'case_d1_' . $label,
-                null,
-                'prj_live_1',
-                [
-                    'invoice_id' => 'inv_v1_d1_' . $label,
-                    'project_id' => 'prj_live_1',
-                    'status'     => 'paid',
-                    'is_test'    => false,
-                    'order'      => $orderObj,
-                ],
-                false,
-                'inv_v1_d1_' . $label
-            );
-        }
+        // Duplicate delivery -> 200 duplicate, no second invoice
+        $resp2 = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $sig], $rawBody));
+        self::assertSame(200, $resp2->getStatusCode());
+        $body2 = json_decode($resp2->getContent(), true);
+        self::assertTrue($body2['duplicate'] ?? false);
+        self::assertCount(1, $invoiceRepo->createdInvoices);
+    }
 
-        // Case D2: missing or unsupported authoritative order.currency
-        foreach ([
-            'missing_cur'     => null,
-            'empty_cur'       => '',
-            'unsupported_cur' => 'XYZ',
-            'btc_cur'         => 'BTC',
-        ] as $label => $badCurrency) {
-            $orderObj = ['external_id' => 'ORD-D2-' . $label, 'amount' => '15.00'];
-            if ($badCurrency !== null) {
-                $orderObj['currency'] = $badCurrency;
-            }
-            $this->assertAuthoritativeQuarantined(
-                'case_d2_' . $label,
-                null,
-                'prj_live_1',
-                [
-                    'invoice_id' => 'inv_v1_d2_' . $label,
-                    'project_id' => 'prj_live_1',
-                    'status'     => 'paid',
-                    'is_test'    => false,
-                    'order'      => $orderObj,
-                ],
-                false,
-                'inv_v1_d2_' . $label
-            );
-        }
+    public function testWebhookDualSecretRotationSignatureAccepted(): void
+    {
+        [$controller, $db, $orderRepo, $invoiceRepo, $order] = $this->makeWiredController('sandbox', [
+            new HttpResponse(200, (string) json_encode($this->invoicePayload(
+                'inv_bagisto_rot_1',
+                'bagisto_1001_0',
+                '100.00',
+                'USD',
+                'paid',
+                true,
+                '0xtx_rot_1'
+            )), ['content-type' => 'application/json']),
+        ]);
+        $this->seedSnapshot($db, (string) $order->id, 'inv_bagisto_rot_1', '100.00', 'USD', 'sandbox');
 
-        // Case E: missing or empty authoritative order.external_id
-        foreach (['missing_ext' => null, 'empty_ext' => '   '] as $label => $badExt) {
-            $orderObj = ['amount' => '25.00', 'currency' => 'USD'];
-            if ($badExt !== null) {
-                $orderObj['external_id'] = $badExt;
-            }
-            $this->assertAuthoritativeQuarantined(
-                'case_e_' . $label,
-                null,
-                'prj_live_1',
-                [
-                    'invoice_id' => 'inv_v1_e_' . $label,
-                    'project_id' => 'prj_live_1',
-                    'status'     => 'paid',
-                    'is_test'    => false,
-                    'order'      => $orderObj,
-                ],
-                false,
-                'inv_v1_e_' . $label
-            );
-        }
+        $rawBody = (string) json_encode([
+            'event_id' => 'evt_rot_001',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $this->invoicePayload('inv_bagisto_rot_1', 'bagisto_1001_0', '100.00', 'USD', 'paid', true, '0xtx_rot_1'),
+        ]);
+        $oldHex = hash_hmac('sha256', self::NOW . '.' . $rawBody, 'whsec_old_rotated_secret');
+        $curHex = hash_hmac('sha256', self::NOW . '.' . $rawBody, self::SANDBOX_WEBHOOK_SECRET);
+        $sig = 't=' . self::NOW . ',v1=' . $oldHex . ',v1=' . $curHex;
+
+        $resp = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $sig], $rawBody));
+        self::assertSame(200, $resp->getStatusCode());
+        self::assertSame('processing', $orderRepo->find($order->id)->status);
+        self::assertCount(1, $invoiceRepo->createdInvoices);
+    }
+
+    public function testWebhookRejectsBadSignatureStaleTimestampNonPostAndInFlight(): void
+    {
+        [$controller, $db, , , $order] = $this->makeWiredController('sandbox', []);
+        $this->seedSnapshot($db, (string) $order->id, 'inv_sec_1', '100.00', 'USD', 'sandbox');
+
+        $rawBody = (string) json_encode([
+            'event_id' => 'evt_sec_1',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $this->invoicePayload('inv_sec_1', 'bagisto_1001_0', '100.00', 'USD', 'paid', true),
+        ]);
+
+        // Non-POST -> 405
+        $r405 = $controller->webhook(new Request('GET', [], ''));
+        self::assertSame(405, $r405->getStatusCode());
+
+        // Bad signature -> 401
+        $r401Bad = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => 't=' . self::NOW . ',v1=' . str_repeat('0', 64)], $rawBody));
+        self::assertSame(401, $r401Bad->getStatusCode());
+
+        // Stale timestamp (>300s) -> 401
+        $staleSig = $this->signWebhook($rawBody, self::SANDBOX_WEBHOOK_SECRET, self::NOW - 600);
+        $r401Stale = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $staleSig], $rawBody));
+        self::assertSame(401, $r401Stale->getStatusCode());
+
+        // In-flight reservation held by another worker -> 409
+        $otherStore = new PdoEventStore($db, static fn (): int => self::NOW);
+        self::assertTrue($otherStore->remember('evt_sec_1', 86400));
+
+        $validSig = $this->signWebhook($rawBody, self::SANDBOX_WEBHOOK_SECRET, self::NOW);
+        $r409 = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $validSig], $rawBody));
+        self::assertSame(409, $r409->getStatusCode());
+        self::assertSame('event_in_progress', json_decode($r409->getContent(), true)['error'] ?? null);
+    }
+
+    public function testWebhookCrossEnvironmentSandboxToLiveBlocksSettlementWith200ManualReview(): void
+    {
+        // Active mode is LIVE; incoming webhook is signed with SANDBOX secret for a sandbox snapshot
+        [$controller, $db, $orderRepo, $invoiceRepo, $order] = $this->makeWiredController('live', []);
+        $this->seedSnapshot($db, (string) $order->id, 'inv_cross_env_1', '100.00', 'USD', 'sandbox');
+
+        $rawBody = (string) json_encode([
+            'event_id' => 'evt_cross_env_1',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $this->invoicePayload('inv_cross_env_1', 'bagisto_1001_0', '100.00', 'USD', 'paid', true),
+        ]);
+        $sig = $this->signWebhook($rawBody, self::SANDBOX_WEBHOOK_SECRET, self::NOW);
+
+        $resp = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $sig], $rawBody));
+        self::assertSame(200, $resp->getStatusCode());
+        $decoded = json_decode($resp->getContent(), true);
+        self::assertSame('environment_mismatch', $decoded['reason'] ?? null);
+        self::assertFalse($decoded['applied'] ?? true);
+        self::assertTrue($decoded['manual_review'] ?? false);
+
+        // Order MUST remain pending and NOT invoiced
+        self::assertSame('pending', $orderRepo->find($order->id)->status);
+        self::assertCount(0, $invoiceRepo->createdInvoices);
+        self::assertCount(1, $controller->getRecordedNotes());
+        self::assertStringContainsString('Automatic settlement blocked', $controller->getRecordedNotes()[0]['note']);
+    }
+
+    public function testWebhookIsTestMismatchReturns400WithoutSettlement(): void
+    {
+        [$controller, $db, $orderRepo, $invoiceRepo, $order] = $this->makeWiredController('sandbox', []);
+        $this->seedSnapshot($db, (string) $order->id, 'inv_istest_1', '100.00', 'USD', 'sandbox');
+
+        // Signed with SANDBOX secret, but payload claims is_test = false
+        $rawBody = (string) json_encode([
+            'event_id' => 'evt_istest_1',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $this->invoicePayload('inv_istest_1', 'bagisto_1001_0', '100.00', 'USD', 'paid', false),
+        ]);
+        $sig = $this->signWebhook($rawBody, self::SANDBOX_WEBHOOK_SECRET, self::NOW);
+
+        $resp = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $sig], $rawBody));
+        self::assertSame(400, $resp->getStatusCode());
+        self::assertSame('environment_mismatch', json_decode($resp->getContent(), true)['reason'] ?? null);
+        self::assertSame('pending', $orderRepo->find($order->id)->status);
+        self::assertCount(0, $invoiceRepo->createdInvoices);
+    }
+
+    public function testWebhookReverseVerifyAndAmountGuardBlockMismatchedSettlement(): void
+    {
+        // 1. Reverse verify returns pending while webhook claims paid -> 400
+        [$controller1, $db1, $orderRepo1, $invoiceRepo1, $order1] = $this->makeWiredController('sandbox', [
+            new HttpResponse(200, (string) json_encode($this->invoicePayload(
+                'inv_rv_fail',
+                'bagisto_1001_0',
+                '100.00',
+                'USD',
+                'awaiting_client',
+                true
+            )), ['content-type' => 'application/json']),
+        ]);
+        $this->seedSnapshot($db1, (string) $order1->id, 'inv_rv_fail', '100.00', 'USD', 'sandbox');
+
+        $raw1 = (string) json_encode([
+            'event_id' => 'evt_rv_fail',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $this->invoicePayload('inv_rv_fail', 'bagisto_1001_0', '100.00', 'USD', 'paid', true),
+        ]);
+        $resp1 = $controller1->webhook(new Request('POST', ['X-Webhook-Signature' => $this->signWebhook($raw1, self::SANDBOX_WEBHOOK_SECRET, self::NOW)], $raw1));
+        self::assertSame(400, $resp1->getStatusCode());
+        self::assertSame('reverse_verification_failed', json_decode($resp1->getContent(), true)['reason'] ?? null);
+        self::assertSame('pending', $orderRepo1->find($order1->id)->status);
+        self::assertCount(0, $invoiceRepo1->createdInvoices);
+
+        // 2. AmountGuard mismatch: Bagisto order changed to 150.00 while snapshot/invoice is 100.00 -> 400
+        [$controller2, $db2, $orderRepo2, $invoiceRepo2, $order2] = $this->makeWiredController('sandbox', [
+            new HttpResponse(200, (string) json_encode($this->invoicePayload(
+                'inv_amt_fail',
+                'bagisto_1001_0',
+                '100.00',
+                'USD',
+                'paid',
+                true
+            )), ['content-type' => 'application/json']),
+        ]);
+        $order2->grand_total = 150.00;
+        $this->seedSnapshot($db2, (string) $order2->id, 'inv_amt_fail', '100.00', 'USD', 'sandbox');
+
+        $raw2 = (string) json_encode([
+            'event_id' => 'evt_amt_fail',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $this->invoicePayload('inv_amt_fail', 'bagisto_1001_0', '100.00', 'USD', 'paid', true),
+        ]);
+        $resp2 = $controller2->webhook(new Request('POST', ['X-Webhook-Signature' => $this->signWebhook($raw2, self::SANDBOX_WEBHOOK_SECRET, self::NOW)], $raw2));
+        self::assertSame(400, $resp2->getStatusCode());
+        self::assertSame('amount_or_currency_mismatch', json_decode($resp2->getContent(), true)['reason'] ?? null);
+        self::assertSame('pending', $orderRepo2->find($order2->id)->status);
+        self::assertCount(0, $invoiceRepo2->createdInvoices);
+        self::assertStringContainsString('Manual review:', $controller2->getRecordedNotes()[0]['note']);
+    }
+
+    public function testWebhookPaidLateIsIdempotentNoteOnlyAndNeverSettlesOrReopens(): void
+    {
+        $paidLateInvoice = $this->invoicePayload('inv_late_1', 'bagisto_1001_0', '100.00', 'USD', 'expired', true);
+        $paidLateInvoice['paid_late_at'] = '2026-12-29T12:00:00Z';
+
+        [$controller, $db, $orderRepo, $invoiceRepo, $order] = $this->makeWiredController('sandbox', [
+            new HttpResponse(200, (string) json_encode($paidLateInvoice), ['content-type' => 'application/json']),
+            new HttpResponse(200, (string) json_encode($paidLateInvoice), ['content-type' => 'application/json']),
+        ]);
+        $order->status = 'canceled';
+        $this->seedSnapshot($db, (string) $order->id, 'inv_late_1', '100.00', 'USD', 'sandbox', 'expired');
+
+        $raw1 = (string) json_encode([
+            'event_id' => 'evt_late_1',
+            'event_type' => 'invoice.paid_late',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $paidLateInvoice,
+        ]);
+        $resp1 = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $this->signWebhook($raw1, self::SANDBOX_WEBHOOK_SECRET, self::NOW)], $raw1));
+        self::assertSame(200, $resp1->getStatusCode());
+        $body1 = json_decode($resp1->getContent(), true);
+        self::assertTrue($body1['paid_late_noted'] ?? false);
+        self::assertTrue($body1['applied'] ?? false);
+        self::assertSame('canceled', $orderRepo->find($order->id)->status);
+        self::assertCount(0, $invoiceRepo->createdInvoices);
+        self::assertCount(1, $controller->getRecordedNotes());
+
+        // Different event_id for same paid_late -> still note-only, atomic guard prevents second note!
+        $raw2 = (string) json_encode([
+            'event_id' => 'evt_late_2',
+            'event_type' => 'invoice.paid_late',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $paidLateInvoice,
+        ]);
+        $resp2 = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $this->signWebhook($raw2, self::SANDBOX_WEBHOOK_SECRET, self::NOW)], $raw2));
+        self::assertSame(200, $resp2->getStatusCode());
+        self::assertFalse(json_decode($resp2->getContent(), true)['applied'] ?? true);
+        self::assertCount(1, $controller->getRecordedNotes());
+    }
+
+    public function testWebhookTransient503ReleasesReservationAndUpstream4xxReturns502(): void
+    {
+        // 503 on reverse verify -> returns 503 and releases reservation so retry succeeds
+        [$controller, $db, $orderRepo, , $order] = $this->makeWiredController('sandbox', [
+            new HttpResponse(503, (string) json_encode(['detail' => 'Service unavailable']), ['content-type' => 'application/json']),
+            new HttpResponse(404, (string) json_encode(['detail' => 'Invoice not found']), ['content-type' => 'application/json']),
+        ]);
+        $this->seedSnapshot($db, (string) $order->id, 'inv_503_1', '100.00', 'USD', 'sandbox');
+
+        $raw = (string) json_encode([
+            'event_id' => 'evt_503_1',
+            'event_type' => 'invoice.paid',
+            'version' => 1,
+            'occurred_at' => self::NOW,
+            'data' => $this->invoicePayload('inv_503_1', 'bagisto_1001_0', '100.00', 'USD', 'paid', true),
+        ]);
+        $sig = $this->signWebhook($raw, self::SANDBOX_WEBHOOK_SECRET, self::NOW);
+
+        // RetryingTransport retries 503 up to max attempts or direct transport returns 503 -> 503
+        $resp503 = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $sig], $raw));
+        self::assertSame(503, $resp503->getStatusCode());
+
+        // Because reservation was released, same event_id is NOT 409/duplicate on retry -> gets 502 from 404 upstream
+        $resp502 = $controller->webhook(new Request('POST', ['X-Webhook-Signature' => $sig], $raw));
+        self::assertSame(502, $resp502->getStatusCode());
+        self::assertSame('pending', $orderRepo->find($order->id)->status);
+    }
+
+    public function testPdoEventStoreOwnerFencingAndCasTakeover(): void
+    {
+        $now = self::NOW;
+        $clock = static function () use (&$now): int {
+            return $now;
+        };
+        $db = new InMemoryDbDriver();
+        $workerA = new PdoEventStore($db, $clock);
+        $workerB = new PdoEventStore($db, $clock);
+
+        self::assertTrue($workerA->remember('evt_fence_1', 3600));
+        self::assertFalse($workerB->remember('evt_fence_1', 3600));
+
+        // Advance past 300s reservation TTL -> workerB takes over via CAS
+        $now += PdoEventStore::RESERVATION_SECONDS + 5;
+        self::assertTrue($workerB->remember('evt_fence_1', 3600));
+
+        // Stale workerA cannot commit or release workerB's reservation
+        self::assertFalse($workerA->commit('evt_fence_1'));
+        $workerA->release('evt_fence_1');
+
+        // workerB commits cleanly
+        self::assertTrue($workerB->commit('evt_fence_1'));
+        self::assertTrue($workerB->isCommitted('evt_fence_1'));
     }
 
     /**
-     * @param array<string, mixed>|null $savedOrder
-     * @param array<string, mixed>      $authoritativeResponse
+     * @param list<HttpResponse> $responses
+     * @return array{0: PaymosController, 1: InMemoryDbDriver, 2: OrderRepository, 3: InvoiceRepository, 4: object}
      */
-    private function assertAuthoritativeQuarantined(
-        string $caseName,
-        ?array $savedOrder,
-        string $expectedProjectId,
-        array $authoritativeResponse,
-        bool $gatewayIsTest,
-        string $invoiceId
-    ): void {
-        $store = new FileStateStore($this->tempDir . '/state_' . $caseName . '.json');
-        if ($savedOrder !== null) {
-            $store->saveOrderAttempt((string) $savedOrder['external_order_id'], $savedOrder);
-        }
+    private function makeWiredController(string $mode, array $responses): array
+    {
+        $db = new InMemoryDbDriver();
+        $clock = static fn (): int => self::NOW;
+        $store = new CredentialStore($db, null, $clock);
+        $store->saveCredentials($this->sampleCredentials());
 
-        $client = new PaymosClient(
-            $gatewayIsTest ? 'pk_test_1' : 'pk_live_1',
-            $gatewayIsTest ? 'sk_test_1' : 'sk_live_1',
-            $expectedProjectId,
-            Constants::API_BASE_URL,
-            15,
-            static fn(): array => [
-                'status' => 200,
-                'body'   => json_encode($authoritativeResponse, JSON_THROW_ON_ERROR),
-            ],
-            static fn(): int => self::NOW
+        $orderRepo = new OrderRepository();
+        $invoiceRepo = new InvoiceRepository($orderRepo);
+        $order = $orderRepo->create([
+            'grand_total' => 100.00,
+            'cart_currency_code' => 'USD',
+            'items' => [(object) ['id' => 1, 'name' => 'Widget', 'quantity' => 1]],
+        ]);
+
+        $transport = new MockTransport($responses);
+        $controller = new PaymosController(
+            $orderRepo,
+            $invoiceRepo,
+            $db,
+            $transport,
+            ['mode' => $mode],
+            $clock
         );
 
-        $transitions = [];
-        $processor = new WebhookProcessor(
-            $client,
-            $store,
-            $gatewayIsTest,
-            $expectedProjectId,
-            self::SECRET,
-            null,
-            300,
-            static fn(): int => self::NOW,
-            static function (array $t) use (&$transitions): void {
-                $transitions[] = $t;
-            }
-        );
-
-        $eventId = 'evt_' . $caseName;
-        $body = json_encode([
-            'event_id'    => $eventId,
-            'event_type'  => 'invoice.paid',
-            'version'     => 1,
-            'occurred_at' => self::NOW,
-            'data'        => [
-                'invoice_id' => $invoiceId,
-                'is_test'    => $gatewayIsTest,
-            ],
-        ], JSON_THROW_ON_ERROR);
-        $sig = WebhookVerifier::buildSignatureHeader(self::SECRET, self::NOW, $body);
-
-        $resp = $processor->process('POST', ['Content-Type' => 'application/json', 'X-Webhook-Signature' => $sig], $body);
-        self::assertSame(200, $resp['status'], "Case {$caseName} must return 200.");
-        self::assertTrue($resp['manual_review'], "Case {$caseName} must flag manual_review=true.");
-        self::assertSame('manual_review', $resp['outcome'], "Case {$caseName} must never settle.");
-        self::assertSame('processed', $store->tryClaimEvent($eventId, self::NOW), "Case {$caseName} must commit dedup.");
-        self::assertCount(1, $transitions, "Case {$caseName} must emit exactly one transition.");
-        self::assertSame('manual_review', $transitions[0]['action'], "Case {$caseName} must never emit settle.");
-        if ($savedOrder !== null) {
-            $after = $store->findOrderAttempt((string) $savedOrder['external_order_id']);
-            self::assertNotNull($after);
-            self::assertSame($savedOrder['status'], $after['status'], "Case {$caseName} must not mutate saved status.");
-            self::assertTrue($after['manual_review']);
-        }
+        return [$controller, $db, $orderRepo, $invoiceRepo, $order];
     }
 
-    private function removeDir(string $dir): void
+    private function seedSnapshot(
+        InMemoryDbDriver $db,
+        string $orderId,
+        string $paymosInvoiceId,
+        string $amount,
+        string $currency,
+        string $env,
+        string $status = 'created'
+    ): void {
+        $snapshots = new SnapshotStore($db, static fn (): int => self::NOW);
+        $snapshots->save([
+            'external_order_id' => 'bagisto_' . $orderId . '_0',
+            'paymos_invoice_id' => $paymosInvoiceId,
+            'platform_ref' => $orderId,
+            'amount' => $amount,
+            'invoice_total' => $amount,
+            'currency' => $currency,
+            'environment' => $env,
+            'project_id' => $env === 'sandbox' ? self::SANDBOX_PROJECT_ID : self::LIVE_PROJECT_ID,
+            'payment_url' => 'https://checkout.paymos.io/invoice/' . $paymosInvoiceId,
+            'status' => $status,
+            'renewal_attempt' => 0,
+            'created_at' => self::NOW,
+            'updated_at' => self::NOW,
+        ]);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private function invoicePayload(
+        string $invoiceId,
+        string $externalOrderId,
+        string $amount,
+        string $currency,
+        string $status,
+        bool $isTest,
+        ?string $txHash = null
+    ): array {
+        $data = [
+            'invoice_id' => $invoiceId,
+            'project_id' => $isTest ? self::SANDBOX_PROJECT_ID : self::LIVE_PROJECT_ID,
+            'status' => $status,
+            'is_test' => $isTest,
+            'order' => [
+                'external_id' => $externalOrderId,
+                'amount' => $amount,
+                'currency' => $currency,
+            ],
+        ];
+        if ($txHash !== null) {
+            $data['payment'] = [
+                'currency' => 'USDT',
+                'network' => 'trc20',
+                'transfers' => [
+                    ['status' => 'confirmed', 'tx_hash' => $txHash],
+                ],
+            ];
+        }
+
+        return $data;
+    }
+
+    private function signWebhook(string $rawBody, string $secret, int $timestamp): string
     {
-        if (!is_dir($dir)) {
-            return;
-        }
-        $entries = scandir($dir);
-        if (is_array($entries)) {
-            foreach ($entries as $entry) {
-                if ($entry === '.' || $entry === '..') {
-                    continue;
-                }
-                $full = $dir . '/' . $entry;
-                if (is_dir($full)) {
-                    $this->removeDir($full);
-                } else {
-                    @unlink($full);
-                }
-            }
-        }
-        @rmdir($dir);
+        $sig = hash_hmac('sha256', $timestamp . '.' . $rawBody, $secret);
+
+        return 't=' . $timestamp . ',v1=' . $sig;
+    }
+
+    /**
+     * @return array<string, array<string, mixed>>
+     */
+    private function sampleCredentials(): array
+    {
+        return [
+            'sandbox' => [
+                'base_url' => 'https://api.paymos.io',
+                'api_key' => self::SANDBOX_API_KEY,
+                'api_secret' => self::SANDBOX_API_SECRET,
+                'project_id' => self::SANDBOX_PROJECT_ID,
+                'webhook_secret' => self::SANDBOX_WEBHOOK_SECRET,
+                'capabilities' => ['invoice_refunds_v1'],
+                'refund_contract_version' => 1,
+                'refunds_enabled' => true,
+            ],
+            'live' => [
+                'base_url' => 'https://api.paymos.io',
+                'api_key' => self::LIVE_API_KEY,
+                'api_secret' => self::LIVE_API_SECRET,
+                'project_id' => self::LIVE_PROJECT_ID,
+                'webhook_secret' => self::LIVE_WEBHOOK_SECRET,
+                'capabilities' => ['invoice_refunds_v1'],
+                'refund_contract_version' => 1,
+                'refunds_enabled' => true,
+            ],
+        ];
     }
 }

@@ -1,0 +1,125 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and attach deterministic release ZIP
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup PHP
+        uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          extensions: zip
+          coverage: none
+
+      - name: Build deterministic paymos-bagisto ZIP and SHA-256 checksum
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          mkdir -p dist
+          php <<'PHP'
+          <?php
+          declare(strict_types=1);
+
+          $tag = getenv('TAG') ?: 'v0.0.0';
+          $root = getcwd();
+          $zipPath = $root . '/dist/paymos-bagisto-' . $tag . '.zip';
+
+          $files = [];
+          $includeDirs = ['src', 'lang'];
+          foreach ($includeDirs as $dir) {
+              $fullDir = $root . '/' . $dir;
+              if (!is_dir($fullDir)) {
+                  continue;
+              }
+              $iterator = new RecursiveIteratorIterator(
+                  new RecursiveDirectoryIterator($fullDir, FilesystemIterator::SKIP_DOTS)
+              );
+              foreach ($iterator as $fileInfo) {
+                  if (!$fileInfo->isFile()) {
+                      continue;
+                  }
+                  $rel = str_replace('\\', '/', substr($fileInfo->getPathname(), strlen($root) + 1));
+                  $files[] = $rel;
+              }
+          }
+
+          $rootFiles = ['composer.json', 'CHANGELOG.md', 'LICENSE', 'SECURITY.md'];
+          foreach (glob($root . '/README*.md') ?: [] as $readme) {
+              if (is_file($readme)) {
+                  $rootFiles[] = basename($readme);
+              }
+          }
+          foreach ($rootFiles as $rel) {
+              if (is_file($root . '/' . $rel)) {
+                  $files[] = $rel;
+              }
+          }
+
+          $files = array_values(array_unique($files));
+          sort($files, SORT_STRING);
+
+          if ($files === []) {
+              fwrite(STDERR, "No release files collected.\n");
+              exit(1);
+          }
+
+          $zip = new ZipArchive();
+          if ($zip->open($zipPath, ZipArchive::CREATE | ZipArchive::OVERWRITE) !== true) {
+              fwrite(STDERR, "Failed to open ZIP archive: {$zipPath}\n");
+              exit(1);
+          }
+
+          $fixedMtime = gmmktime(0, 0, 0, 1, 1, 1980);
+          foreach ($files as $rel) {
+              $abs = $root . '/' . $rel;
+              $contents = file_get_contents($abs);
+              if (!is_string($contents)) {
+                  fwrite(STDERR, "Failed to read file: {$abs}\n");
+                  exit(1);
+              }
+              $zip->addFromString($rel, $contents);
+              $zip->setCompressionName($rel, ZipArchive::CM_DEFLATE);
+              $zip->setMtimeName($rel, $fixedMtime);
+              $zip->setExternalAttributesName($rel, ZipArchive::OPS_UNIX, 0100644 << 16);
+          }
+
+          if (!$zip->close()) {
+              fwrite(STDERR, "Failed to finalize ZIP archive.\n");
+              exit(1);
+          }
+          PHP
+          (cd dist && sha256sum "paymos-bagisto-${TAG}.zip" > "paymos-bagisto-${TAG}.zip.sha256")
+          ls -la dist
+
+      - name: Wait for GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          found=0
+          for i in $(seq 1 12); do
+            if gh release view "${TAG}" >/dev/null 2>&1; then
+              found=1
+              break
+            fi
+            sleep 5
+          done
+          if [ "${found}" -ne 1 ]; then
+            gh release create "${TAG}" --title "${TAG}" --generate-notes
+          fi
+          gh release upload "${TAG}" \
+            "dist/paymos-bagisto-${TAG}.zip" \
+            "dist/paymos-bagisto-${TAG}.zip.sha256" \
+            --clobber

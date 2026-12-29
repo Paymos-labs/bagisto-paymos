@@ -1,9 +1,9 @@
 <?php
 
 /**
- * Zero-dependency standalone test runner compatible with PHPUnit TestCase classes.
+ * Standalone test runner compatible with PHPUnit TestCase classes.
  *
- * Usage: php tests/run.php
+ * Usage: PAYMOS_SDK_SRC=/path/to/php-sdk/src php tests/run.php
  */
 
 declare(strict_types=1);

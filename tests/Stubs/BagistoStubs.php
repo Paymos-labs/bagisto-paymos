@@ -4,12 +4,58 @@ declare(strict_types=1);
 
 namespace Paymos\Bagisto\Tests\Stubs {
     /**
+     * Minimal container stub supporting Laravel bindIf(), bound(), make(), getLocale().
+     */
+    final class FakeLaravelApp
+    {
+        /** @var array<string, callable|object> */
+        public array $bindings = [];
+
+        public string $locale = 'en';
+
+        public function bindIf(string $abstract, callable|object $concrete): void
+        {
+            if (!array_key_exists($abstract, $this->bindings)) {
+                $this->bindings[$abstract] = $concrete;
+            }
+        }
+
+        public function bind(string $abstract, callable|object $concrete): void
+        {
+            $this->bindings[$abstract] = $concrete;
+        }
+
+        public function bound(string $abstract): bool
+        {
+            return array_key_exists($abstract, $this->bindings);
+        }
+
+        public function make(string $abstract): mixed
+        {
+            if (!array_key_exists($abstract, $this->bindings)) {
+                throw new \RuntimeException('Unbound abstract: ' . $abstract);
+            }
+            $entry = $this->bindings[$abstract];
+
+            return is_callable($entry) ? $entry($this) : $entry;
+        }
+
+        public function getLocale(): string
+        {
+            return $this->locale;
+        }
+    }
+
+    /**
      * Central deterministic state registry for Bagisto 2.x / Laravel stubs in tests.
      */
     final class BagistoTestRegistry
     {
-        /** @var array<string, mixed> */
+        /** @var array<string, mixed> Bagisto core() config values */
         public static array $config = [];
+
+        /** @var array<string, mixed> Laravel config() values */
+        public static array $laravelConfig = [];
 
         /** @var array<string, array<string, mixed>> */
         public static array $mergedConfigs = [];
@@ -23,8 +69,14 @@ namespace Paymos\Bagisto\Tests\Stubs {
         /** @var list<array<string, mixed>> */
         public static array $routes = [];
 
+        /** @var list<array<string, mixed>> */
+        public static array $scheduledJobs = [];
+
         /** @var array<string, array<string, mixed>> */
         public static array $tables = [];
+
+        /** @var array<string, list<array<string, mixed>>> */
+        public static array $tableIndexes = [];
 
         /** @var list<string> */
         public static array $droppedTables = [];
@@ -32,12 +84,15 @@ namespace Paymos\Bagisto\Tests\Stubs {
         public static ?object $cart = null;
         public static bool $cartDeactivated = false;
         public static ?\Illuminate\Http\Request $currentRequest = null;
+        public static ?FakeLaravelApp $app = null;
+        public static ?string $csrfToken = null;
+        public static bool $adminAuthenticated = false;
 
         /** @var array<string, string> */
         public static array $namedRoutes = [
             'paymos.redirect'              => 'https://store.example/paymos/redirect',
+            'paymos.success'               => 'https://store.example/paymos/success',
             'paymos.cancel'                => 'https://store.example/paymos/cancel',
-            'paymos.return'                => 'https://store.example/paymos/return',
             'paymos.webhook'               => 'https://store.example/paymos/webhook',
             'shop.checkout.cart.index'     => 'https://store.example/checkout/cart',
             'shop.checkout.onepage.success'=> 'https://store.example/checkout/onepage/success',
@@ -48,15 +103,27 @@ namespace Paymos\Bagisto\Tests\Stubs {
         public static function reset(): void
         {
             self::$config = [];
+            self::$laravelConfig = [
+                'app.key' => 'base64:' . base64_encode(str_repeat('K', 32)),
+                'app.previous_keys' => [],
+                'app.url' => 'https://store.example',
+                'app.locale' => 'en',
+                'app.admin_url' => 'admin',
+            ];
             self::$mergedConfigs = [];
             self::$loadedRouteFiles = [];
             self::$loadedMigrationPaths = [];
             self::$routes = [];
+            self::$scheduledJobs = [];
             self::$tables = [];
+            self::$tableIndexes = [];
             self::$droppedTables = [];
             self::$cart = null;
             self::$cartDeactivated = false;
             self::$currentRequest = null;
+            self::$app = new FakeLaravelApp();
+            self::$csrfToken = null;
+            self::$adminAuthenticated = false;
             self::$storagePath = rtrim(sys_get_temp_dir(), '/\\') . '/paymos-bagisto-tests';
         }
     }
@@ -116,16 +183,23 @@ namespace Illuminate\Database\Schema {
                 $this->meta = $meta;
             }
 
-            public function index(): self
+            public function primary(): self
             {
-                $this->meta['index'] = true;
+                $this->meta['primary'] = true;
 
                 return $this;
             }
 
-            public function unique(): self
+            public function index(?string $name = null): self
             {
-                $this->meta['unique'] = true;
+                $this->meta['index'] = $name ?? true;
+
+                return $this;
+            }
+
+            public function unique(?string $name = null): self
+            {
+                $this->meta['unique'] = $name ?? true;
 
                 return $this;
             }
@@ -154,6 +228,9 @@ namespace Illuminate\Database\Schema {
             /** @var array<string, ColumnDefinition> */
             public array $columns = [];
 
+            /** @var list<array<string, mixed>> */
+            public array $indexes = [];
+
             public function __construct(string $table)
             {
                 $this->table = $table;
@@ -169,9 +246,24 @@ namespace Illuminate\Database\Schema {
                 return $this->add($column, ['type' => 'unsignedBigInteger']);
             }
 
+            public function unsignedInteger(string $column): ColumnDefinition
+            {
+                return $this->add($column, ['type' => 'unsignedInteger']);
+            }
+
             public function string(string $column, int $length = 255): ColumnDefinition
             {
                 return $this->add($column, ['type' => 'string', 'length' => $length]);
+            }
+
+            public function text(string $column): ColumnDefinition
+            {
+                return $this->add($column, ['type' => 'text']);
+            }
+
+            public function longText(string $column): ColumnDefinition
+            {
+                return $this->add($column, ['type' => 'longText']);
             }
 
             public function boolean(string $column): ColumnDefinition
@@ -196,6 +288,22 @@ namespace Illuminate\Database\Schema {
             }
 
             /**
+             * @param string|list<string> $columns
+             */
+            public function unique(string|array $columns, ?string $name = null): void
+            {
+                $this->indexes[] = ['type' => 'unique', 'columns' => (array) $columns, 'name' => $name];
+            }
+
+            /**
+             * @param string|list<string> $columns
+             */
+            public function index(string|array $columns, ?string $name = null): void
+            {
+                $this->indexes[] = ['type' => 'index', 'columns' => (array) $columns, 'name' => $name];
+            }
+
+            /**
              * @param array<string, mixed> $meta
              */
             private function add(string $column, array $meta): ColumnDefinition
@@ -216,6 +324,11 @@ namespace Illuminate\Support\Facades {
     if (!class_exists(Schema::class)) {
         final class Schema
         {
+            public static function hasTable(string $table): bool
+            {
+                return array_key_exists($table, BagistoTestRegistry::$tables);
+            }
+
             public static function create(string $table, callable $callback): void
             {
                 $blueprint = new Blueprint($table);
@@ -225,12 +338,59 @@ namespace Illuminate\Support\Facades {
                     $cols[$name] = $def->meta;
                 }
                 BagistoTestRegistry::$tables[$table] = $cols;
+                BagistoTestRegistry::$tableIndexes[$table] = $blueprint->indexes;
             }
 
             public static function dropIfExists(string $table): void
             {
                 BagistoTestRegistry::$droppedTables[] = $table;
-                unset(BagistoTestRegistry::$tables[$table]);
+                unset(BagistoTestRegistry::$tables[$table], BagistoTestRegistry::$tableIndexes[$table]);
+            }
+        }
+    }
+
+    if (!class_exists(Schedule::class)) {
+        final class Schedule
+        {
+            public static function call(callable $callback): object
+            {
+                $idx = count(BagistoTestRegistry::$scheduledJobs);
+                BagistoTestRegistry::$scheduledJobs[$idx] = [
+                    'callback' => $callback,
+                    'frequency' => null,
+                    'name' => null,
+                    'without_overlapping' => false,
+                ];
+
+                return new class ($idx) {
+                    private int $idx;
+
+                    public function __construct(int $idx)
+                    {
+                        $this->idx = $idx;
+                    }
+
+                    public function everyTenMinutes(): self
+                    {
+                        BagistoTestRegistry::$scheduledJobs[$this->idx]['frequency'] = 'everyTenMinutes';
+
+                        return $this;
+                    }
+
+                    public function name(string $name): self
+                    {
+                        BagistoTestRegistry::$scheduledJobs[$this->idx]['name'] = $name;
+
+                        return $this;
+                    }
+
+                    public function withoutOverlapping(): self
+                    {
+                        BagistoTestRegistry::$scheduledJobs[$this->idx]['without_overlapping'] = true;
+
+                        return $this;
+                    }
+                };
             }
         }
     }
@@ -418,6 +578,26 @@ namespace Illuminate\Http {
                 return $this->queryParams[$key] ?? $default;
             }
 
+            /**
+             * @return array<string, mixed>
+             */
+            public function all(): array
+            {
+                $decoded = [];
+                if ($this->content !== '') {
+                    try {
+                        $json = json_decode($this->content, true, 32, JSON_THROW_ON_ERROR);
+                        if (is_array($json)) {
+                            $decoded = $json;
+                        }
+                    } catch (\JsonException $e) {
+                        // Ignore non-JSON body.
+                    }
+                }
+
+                return array_merge($this->queryParams, $decoded, $this->inputParams);
+            }
+
             public function input(string $key, mixed $default = null): mixed
             {
                 if (array_key_exists($key, $this->inputParams)) {
@@ -429,8 +609,8 @@ namespace Illuminate\Http {
                         if (is_array($decoded) && array_key_exists($key, $decoded)) {
                             return $decoded[$key];
                         }
-                    } catch (\JsonException) {
-                        // Ignore non-JSON body
+                    } catch (\JsonException $e) {
+                        // Ignore non-JSON body.
                     }
                 }
                 if (array_key_exists($key, $this->queryParams)) {
@@ -593,6 +773,9 @@ namespace Webkul\Sales\Repositories {
                     public string $order_currency_code;
                     public mixed $grand_total;
 
+                    /** @var list<string> */
+                    public array $paymos_transaction_ids = [];
+
                     /** @var list<object> */
                     public array $items;
 
@@ -623,6 +806,9 @@ namespace Webkul\Sales\Repositories {
             {
                 if (isset($this->orders[$id])) {
                     return $this->orders[$id];
+                }
+                if (is_numeric($id) && isset($this->orders[(int) $id])) {
+                    return $this->orders[(int) $id];
                 }
                 foreach ($this->orders as $order) {
                     if (isset($order->increment_id) && (string) $order->increment_id === (string) $id) {
@@ -702,6 +888,52 @@ namespace {
                     return BagistoTestRegistry::$config[$key] ?? null;
                 }
             };
+        }
+    }
+
+    if (!function_exists('config')) {
+        function config(?string $key = null, mixed $default = null): mixed
+        {
+            if ($key === null) {
+                return BagistoTestRegistry::$laravelConfig;
+            }
+
+            return array_key_exists($key, BagistoTestRegistry::$laravelConfig)
+                ? BagistoTestRegistry::$laravelConfig[$key]
+                : $default;
+        }
+    }
+
+    if (!function_exists('app')) {
+        function app(?string $abstract = null): mixed
+        {
+            if (BagistoTestRegistry::$app === null) {
+                BagistoTestRegistry::$app = new \Paymos\Bagisto\Tests\Stubs\FakeLaravelApp();
+            }
+            if ($abstract === null) {
+                return BagistoTestRegistry::$app;
+            }
+
+            return BagistoTestRegistry::$app->make($abstract);
+        }
+    }
+
+    if (!function_exists('auth')) {
+        function auth(?string $guard = null): object
+        {
+            return new class () {
+                public function check(): bool
+                {
+                    return BagistoTestRegistry::$adminAuthenticated;
+                }
+            };
+        }
+    }
+
+    if (!function_exists('csrf_token')) {
+        function csrf_token(): ?string
+        {
+            return BagistoTestRegistry::$csrfToken;
         }
     }
 
